@@ -1,6 +1,7 @@
 import * as THREE from 'three'
 import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeometry.js'
 
+import { OPERATORS, type OperatorColors } from '../../operators'
 import { cfClamp, cfDamp } from './math'
 import type { CfWeaponSpec } from './weapons'
 
@@ -107,7 +108,7 @@ export class CfViewModel {
   private shells: Shell[] = []
   private disposed = false
 
-  constructor(renderer?: THREE.WebGLRenderer) {
+  constructor(renderer?: THREE.WebGLRenderer, private readonly colors: OperatorColors = OPERATORS.tide.colors) {
     this.shared = {
       rough: makeRoughnessTexture(),
       wood: makeWoodTexture(),
@@ -226,9 +227,18 @@ export class CfViewModel {
       envMapIntensity: 1.9,
     }))
     const glove = this.track(new THREE.MeshStandardMaterial({
-      color: '#262c31',
+      color: this.colors.glove,
       metalness: 0.08,
       roughness: 0.85,
+    }))
+    const sleeve = this.track(new THREE.MeshStandardMaterial({
+      color: this.colors.fabric, roughness: 0.86,
+    }))
+    const guard = this.track(new THREE.MeshStandardMaterial({
+      color: this.colors.shell, metalness: 0.19, roughness: 0.48,
+    }))
+    const wristBand = this.track(new THREE.MeshStandardMaterial({
+      color: this.colors.accent, roughness: 0.51,
     }))
     const glass = this.track(new THREE.MeshStandardMaterial({
       color: '#0b2f4a',
@@ -288,6 +298,21 @@ export class CfViewModel {
     const cyl = (r1: number, r2: number, length: number, material: THREE.Material, x: number, y: number, z: number, segments = 12, parent?: THREE.Object3D) =>
       add(new THREE.CylinderGeometry(r1, r2, length, segments), material, x, y, z, Math.PI / 2, 0, 0, parent ?? group)
 
+    const addCuff = (x: number, y: number, z: number, side: number) => {
+      const arm = new THREE.Group()
+      arm.position.set(x, y, z)
+      const supportArm = side < 0
+      arm.rotation.set(supportArm ? 0.43 : 0.19, side * 0.40, side * 0.12)
+      group.add(arm)
+      const length = supportArm ? 0.58 : 0.27
+      const fabric = new THREE.CylinderGeometry(0.055, 0.044, length, 12, 1)
+      fabric.rotateX(Math.PI / 2).scale(1, 0.9, 1)
+      add(fabric, sleeve, 0, 0, length / 2 - 0.012, 0, 0, 0, arm)
+      rbox(0.094, 0.088, 0.024, wristBand, 0, 0, 0.018, 0, 0, 0, arm)
+      rbox(0.065, 0.018, 0.122, guard, 0, 0.042, 0.108, -0.04, 0, 0, arm)
+      rbox(0.053, 0.009, 0.028, glove, 0, 0.051, 0.14, -0.01, 0, 0, arm)
+    }
+
     const addHands = (gripZ: number, foregripZ: number | null, gripY = -0.1, foreY = -0.095) => {
       // 右手从射手一侧（画面前方）包住握把：掌背朝向镜头
       rbox(0.056, 0.08, 0.092, glove, 0.03, gripY, gripZ + 0.02, 0.18, 0, 0.05)
@@ -295,10 +320,12 @@ export class CfViewModel {
       box(0.052, 0.018, 0.055, glove, 0.004, gripY + 0.022, gripZ - 0.035, 0.12, 0, 0)
       // 拇指压在握把左侧
       rbox(0.02, 0.052, 0.03, glove, -0.026, gripY + 0.008, gripZ - 0.012, 0, 0, 0.24)
+      addCuff(0.049, gripY - 0.027, gripZ + 0.056, 1)
       if (foregripZ !== null) {
         // 左手：托住护木（从上方视角只能看到手指）
         rbox(0.062, 0.072, 0.09, glove, -0.014, foreY, foregripZ, 0.12, 0, -0.16)
         box(0.03, 0.014, 0.066, glove, -0.014, foreY + 0.03, foregripZ - 0.035, 0.12, 0, -0.16)
+        addCuff(-0.045, foreY - 0.029, foregripZ + 0.032, -1)
       }
     }
 
@@ -307,6 +334,8 @@ export class CfViewModel {
       rbox(0.058, 0.078, 0.088, glove, 0.022, -0.135, -0.15, 0.24, 0, 0.06)
       rbox(0.052, 0.065, 0.075, glove, -0.026, -0.155, -0.13, 0.18, 0, -0.22)
       box(0.036, 0.016, 0.05, glove, 0.004, -0.1, -0.175, 0.2, 0, 0)
+      addCuff(0.039, -0.159, -0.105, 1)
+      addCuff(-0.043, -0.171, -0.091, -1)
     }
 
     let muzzleZ = -0.95
@@ -530,7 +559,12 @@ export class CfViewModel {
       transparent: true,
       opacity: 0,
       depthWrite: false,
-      blending: THREE.AdditiveBlending,
+      // 加色光效只改变亮度，保留枪模 HDR 层的遮挡 alpha。
+      blending: THREE.CustomBlending,
+      blendSrc: THREE.SrcAlphaFactor,
+      blendDst: THREE.OneFactor,
+      blendSrcAlpha: THREE.ZeroFactor,
+      blendDstAlpha: THREE.OneFactor,
     }))
     const flash = new THREE.Sprite(flashMaterial)
     flash.position.z = -0.02
@@ -791,7 +825,9 @@ export class CfViewModel {
   }
 
   resize(width: number, height: number) {
-    this.camera.aspect = Math.max(0.1, width / Math.max(1, height))
+    const aspect = Math.max(0.1, width / Math.max(1, height))
+    if (aspect === this.camera.aspect) return
+    this.camera.aspect = aspect
     this.camera.updateProjectionMatrix()
   }
 

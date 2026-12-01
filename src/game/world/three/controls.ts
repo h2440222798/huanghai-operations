@@ -19,6 +19,7 @@ export interface FpsBounds {
 }
 
 const EYE_HEIGHT = 1.7
+const CROUCH_HEIGHT = 1.19
 const WALK_SPEED = 9
 const RUN_SPEED = 26
 const GRAVITY = 20
@@ -40,6 +41,11 @@ export class FirstPersonController {
   private vy = 0 // 垂直速度
   /** 是否在地面（守卫战枪模摆动/散布需要读取） */
   grounded = true
+  canCrouch = false
+
+  get crouched() {
+    return this.canCrouch && this.grounded && this.keys.has('KeyC')
+  }
 
   /** 当前水平速度（守卫战移动散布 / 敌方命中率闪避需要读取） */
   get horizontalSpeed() {
@@ -213,8 +219,10 @@ export class FirstPersonController {
     if (this.keys.has('KeyD') || this.keys.has('ArrowRight')) wish.add(right)
     if (this.keys.has('KeyA') || this.keys.has('ArrowLeft')) wish.sub(right)
 
-    const sprint = this.keys.has('ShiftLeft') || this.keys.has('ShiftRight')
-    const speed = (sprint ? RUN_SPEED : WALK_SPEED) * (gliding ? GLIDE_SPEED_BOOST : 1) * this.moveScale * this.speedScale
+    const crouched = this.crouched
+    const sprint = !crouched && (this.keys.has('ShiftLeft') || this.keys.has('ShiftRight'))
+    const speed = (sprint ? RUN_SPEED : WALK_SPEED) * (gliding ? GLIDE_SPEED_BOOST : 1)
+      * (crouched ? 0.60 : 1) * this.moveScale * this.speedScale
     if (wish.lengthSq() > 0) wish.normalize().multiplyScalar(speed)
 
     // 平滑加速/减速，空中操控性略低
@@ -228,9 +236,12 @@ export class FirstPersonController {
       if (gliding && this.vy < -GLIDE_FALL_SPEED) this.vy = -GLIDE_FALL_SPEED
     }
     camera.position.y += this.vy * dt
-    if (camera.position.y <= EYE_HEIGHT) {
+    if (this.vy <= 0 && camera.position.y <= EYE_HEIGHT) {
       // 落地
-      camera.position.y = EYE_HEIGHT
+      const eye = crouched ? CROUCH_HEIGHT : EYE_HEIGHT
+      camera.position.y = this.grounded
+        ? THREE.MathUtils.lerp(Math.max(CROUCH_HEIGHT, camera.position.y), eye, 1 - Math.exp(-dt * 16))
+        : EYE_HEIGHT
       this.vy = 0
       this.grounded = true
       this.jumpsUsed = 0

@@ -5,7 +5,7 @@ import { GLSL_NOISE, GLSL_SKY_COMMON } from './cinematic/glsl'
 /**
  * 程序化天空穹顶。
  *
- * 参考项目里最有辨识度的一层就是它：天光渐变 + Mile 散射光晕 + 一层会
+ * 参考项目里最有辨识度的一层就是它：天光渐变 + 米氏散射光晕 + 一层会
  * 被太阳"烧穿"的程序化云海 + 日轮/月轮/星点。全部在着色器里算，没有贴图，
  * 所以可以随昼夜连续变化，也能直接烘成 PMREM 环境贴图给 PBR 材质用。
  */
@@ -33,7 +33,8 @@ const SKY_VERT = /* glsl */ `
   varying vec3 vDir;
   void main(){
     vDir = position;
-    gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    vec4 clip = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    gl_Position = clip.xyww;
   }
 `
 
@@ -55,87 +56,86 @@ const SKY_FRAG = /* glsl */ `
     float ts = skyToSun(d);
 
     /* ---------------- 晴空底色 + 米氏光晕 ---------------- */
-    vec3 sky = mix(uHor, uZen, pow(clamp(h, 0.0, 1.0), 0.42));
-    // 地平线附近的大气带（越靠太阳越暖）
-    sky = mix(sky, horizonColor(d), exp(-h * 7.5) * (0.55 + 0.45 * uHaze));
-    // 太阳周围的光晕：宽晕 + 中晕 + 贴边白热
+    vec3 horizon = horizonColor(d);
+    vec3 sky = mix(horizon, uZen, 1.0 - exp(-h * (5.5 - 2.5 * uHaze)));
     float envAtten = 1.0 - uEnv * 0.9;
-    sky += uSunCol * (pow(s, 6.0) * 0.16 + pow(s, 180.0) * 0.65 + pow(s, 4000.0) * 7.0) * envAtten;
+    float sunlight = (1.0 - uNight) * smoothstep(-0.12, 0.04, uSunDir.y);
+    sky += uSunCol * (pow(s, 9.0) * 0.17 + pow(s, 175.0) * 0.32 + pow(s, 3200.0) * 2.8)
+         * envAtten * sunlight;
 
-    /* ---------------- 程序化云海 ---------------- */
-    vec2 cuv = d.xz / (h + 0.12) * vec2(0.55, 0.92);
-    vec2 q = cuv + vec2(-0.006, 0.002) * uTime;
-    float warp = fbm3(q * 0.5 + 7.1);
-    vec2 qq = q + (warp - 0.5) * 1.35;
-    float dens = fbm5(qq);
-    // 被拉长的脊状细节，模拟云底起伏；靠近地平线时衰减，避免高频走样
-    float ridg = 1.0 - abs(2.0 * fbm3(qq * 3.0 + 5.0) - 1.0);
-    dens = dens * 0.80 + (ridg - 0.6) * 0.22 * smoothstep(0.03, 0.26, h);
+    /* ---------------- 程序化云层 ---------------- */
+    vec2 wind = vec2(-0.004, 0.0014) * uTime;
+    vec2 q = d.xz / (h + 0.14) * vec2(0.83, 0.65) + wind;
+    // 高处的薄云与低处的积云沿不同方向延展。
+    vec2 cirrusUv = d.xz / (h + 0.26) * vec2(0.72, 2.6) - wind * 0.65;
+    float cirrus = smoothstep(0.46, 0.77, fbm3(cirrusUv + 12.6)) * smoothstep(0.015, 0.16, h);
+    sky = mix(sky, mix(uCloudDark, uCloudLit, 0.30 + 0.46 * pow(s, 4.0)), cirrus * 0.28);
+
+    float warp = fbm3(q * 0.64 + 7.1) - 0.5;
+    vec2 cloudUv = q + vec2(warp, -warp) * 1.1;
+    float dens = fbm5(cloudUv);
+    float ridg = 1.0 - abs(2.0 * fbm3(cloudUv * 3.8 + 5.0) - 1.0);
     float big = vnoise(q * 0.2 + 3.7);
-    float body = dens * 0.74 + big * 0.36;
-    float cov = smoothstep(0.52 - uCloud * 0.30, 0.68 - uCloud * 0.24, body);
+    float body = dens * 0.82 + big * 0.18 + (ridg - 0.62) * 0.23 * smoothstep(0.035, 0.16, h);
+    float cov = smoothstep(0.57 - uCloud * 0.24, 0.67 - uCloud * 0.22, body);
+    float edge = mix(0.03, 0.07, uCloud);
+    float rag = (vnoise(q * 0.9 + 11.0) - 0.5) * 0.10;
+    cov *= smoothstep(0.0, edge + 0.09, h + rag);
 
-    // 云层在东方地平线处留出一个燃烧的空隙：太阳永远从缺口烧出来
-    float edge = mix(0.020, 0.115, uCloud);
-    float rag = (vnoise(q * 0.9 + 11.0) - 0.5) * 0.14 + (dens - 0.5) * 0.10;
-    float deck = smoothstep(edge - 0.03, edge + 0.11, h + rag * (0.35 + ts));
-    cov *= deck;
-    float hole = smoothstep(0.972, 0.9985, mu + (dens - 0.5) * 0.012);
-    cov *= 1.0 - 0.93 * hole;
-
-    // 朝太阳方向的密度差 ≈ 云底自阴影，这是"厚"的来源
+    // 向光一侧的密度梯度给云缘染色，较厚的云体保留冷色阴影。
     vec2 sd = normalize(uSunDir.xz + vec2(1e-5));
-    float densS = fbm5(qq + sd * 0.22);
-    float relief = clamp((dens - densS) * 4.5 + 0.5, 0.0, 1.0);
-    float thick = smoothstep(0.40, 0.72, body);
-
-    vec3 cool = mix(uCloudDark, uCloudDark * 0.42, thick);
-    cool *= 0.55 + 0.9 * relief * relief;
-    cool += uHor * 0.10 * pow(1.0 - thick, 3.0);
-
-    // 阳光从缺口斜射到云底：靠近太阳、靠近云缘最强
-    float nearSun = pow(ts, 5.0) * exp(-max(h - edge, 0.0) * 4.5) + pow(s, 7.0);
-    vec3 warm = uCloudLit * nearSun * (0.05 + 2.1 * relief * relief * relief);
-    float rim = cov * (1.0 - cov) * 4.0;
-    warm += uSunCol * rim * pow(ts, 4.0) * (0.35 + 1.5 * pow(s, 6.0)) * (1.0 - 0.8 * hole);
-
-    vec3 cloudC = cool + warm;
-    // 远处云层融进地平线色，形成空气透视
-    cloudC = mix(cloudC, horizonColor(d) * 0.55 + cloudC * 0.45, exp(-h * 9.0));
-
-    vec3 col = mix(sky, cloudC, cov * 0.98);
+    float relief = clamp(0.5 + (dens - fbm5(cloudUv + sd * 0.24)) * 4.2, 0.0, 1.0);
+    float thick = smoothstep(0.45, 0.75, body);
+    vec3 cloudC = uCloudDark * mix(1.16, 0.64, thick) * mix(0.78, 1.15, relief);
+    float nearSun = 0.35 * pow(ts, 4.0) + 0.65 * pow(s, 6.0);
+    float rim = (1.0 - thick) * (0.22 + 0.78 * relief * relief);
+    cloudC += uCloudLit * (0.21 * relief + sunlight * nearSun * (0.26 + 1.65 * rim));
+    cloudC = mix(cloudC, horizon, exp(-h * 10.0) * 0.62);
+    vec3 col = mix(sky, cloudC, cov);
 
     /* ---------------- 太阳 / 月亮 ---------------- */
-    float veil = (1.0 - cov * 0.90) * (1.0 - uEnv);
-    float disk = smoothstep(0.999905, 0.999950, mu);
-    col += uSunCol * disk * 90.0 * veil * uSunDisk;
+    float veil = (1.0 - cov) * (1.0 - uEnv);
+    float diskEdge = max(fwidth(mu), 0.000006);
+    float disk = smoothstep(0.99989 - diskEdge, 0.99989 + diskEdge, mu);
+    col += mix(uSunCol, vec3(1.0), 0.38) * disk * 46.0 * veil * uSunDisk;
 
     float mm = dot(d, uMoonDir);
-    float moon = smoothstep(0.99975, 0.99990, mm);
-    col += vec3(0.86, 0.92, 1.0) * moon * 9.0 * (1.0 - uEnv) * uNight;
-    col += vec3(0.55, 0.68, 1.0) * pow(max(mm, 0.0), 900.0) * 0.35 * uNight * (1.0 - uEnv);
+    float moonEdge = max(fwidth(mm), 0.000006);
+    float moon = smoothstep(0.99978 - moonEdge, 0.99978 + moonEdge, mm);
+    if (moon > 0.0 && uNight > 0.01) {
+      vec3 right = normalize(cross(vec3(0.0, 1.0, 0.0), uMoonDir));
+      vec2 surface = vec2(dot(d, right), dot(d, cross(uMoonDir, right))) * 47.7;
+      float maria = smoothstep(0.34, 0.75, fbm3(surface * 3.4 + 16.0));
+      float limb = sqrt(max(1.0 - dot(surface, surface), 0.0));
+      col += vec3(0.83, 0.91, 1.0) * moon * mix(1.48, 0.74, maria) * (0.78 + 0.22 * limb) * veil * uNight;
+    }
+    col += vec3(0.42, 0.58, 1.0) * pow(max(mm, 0.0), 320.0) * 0.15 * uNight * veil;
 
     /* ---------------- 星空 ---------------- */
-    if (uNight > 0.01 && d.y > 0.0) {
-      vec2 sp = vec2(atan(d.z, d.x) * 24.0, acos(clamp(d.y, -1.0, 1.0)) * 24.0);
-      vec2 cell = floor(sp);
-      vec2 f = fract(sp) - 0.5;
+    vec2 starsUv = d.xz / (h + 0.8) * 148.0;
+    float starEdge = clamp(length(fwidth(starsUv)), 0.05, 0.19);
+    if (uNight > 0.01 && h > 0.0 && uEnv < 0.5) {
+      vec2 cell = floor(starsUv);
       float rnd = hash12(cell);
-      float star = step(0.972, rnd) * smoothstep(0.34, 0.02, length(f));
-      float tw = 0.55 + 0.45 * sin(uTime * 2.1 + rnd * 40.0);
-      col += vec3(0.85, 0.90, 1.0) * star * tw * uNight * smoothstep(0.02, 0.22, d.y) * 2.2;
+      vec2 center = vec2(hash12(cell + 17.0), hash12(cell + 51.0)) * 0.52 + 0.24;
+      float star = smoothstep(0.958, 0.997, rnd) * (1.0 - smoothstep(0.035, 0.035 + starEdge, length(fract(starsUv) - center)));
+      float twinkle = 0.92 + 0.08 * sin(uTime * 1.7 + rnd * 40.0);
+      vec3 tint = mix(vec3(0.66, 0.80, 1.0), vec3(1.0, 0.84, 0.67), hash12(cell + 7.0));
+      col += tint * star * twinkle * uNight * smoothstep(0.025, 0.24, h) * veil * (1.0 - moon) * 0.50;
     }
 
     /* ---------------- 地平线以下：地面反照 ---------------- */
     if (d.y < 0.0) {
       float t = clamp(-d.y * 4.0, 0.0, 1.0);
-      vec3 low = mix(horizonColor(d) * 0.55, uGround, smoothstep(0.0, 0.45, t));
+      vec3 low = mix(horizon * 0.55, uGround, smoothstep(0.0, 0.45, t));
       col = mix(col, low, smoothstep(0.0, 0.10, -d.y));
     }
 
     // 烘 PMREM 时要防止太阳这种极亮像素变成 firefly
     col = mix(col, min(col, vec3(9.0)), uEnv);
     gl_FragColor = vec4(max(col, vec3(0.0)), 1.0);
+    #include <tonemapping_fragment>
+    #include <colorspace_fragment>
   }
 `
 
@@ -177,15 +177,14 @@ export function createSky(scene: THREE.Scene): Sky {
     fragmentShader: SKY_FRAG,
     side: THREE.BackSide,
     depthWrite: false,
-    depthTest: false,
     fog: false,
-    toneMapped: false,
   })
 
   const dome = new THREE.Mesh(new THREE.SphereGeometry(SIZE, 48, 24), material)
   dome.name = 'skyDome'
   dome.frustumCulled = false
-  dome.renderOrder = -1000
+  // 天空贴在最远深度，绘制时跳过已被不透明物体遮挡的像素。
+  dome.renderOrder = 1000
 
   const group = new THREE.Group()
   group.add(dome)

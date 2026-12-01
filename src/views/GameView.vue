@@ -4,10 +4,13 @@ import { useRoute, useRouter } from 'vue-router'
 
 import GameHud from '@/components/GameHud.vue'
 import ModeIcon from '@/components/ModeIcon.vue'
-import { GAME_MODES } from '@/game/meta'
+import OperatorPreview from '@/components/OperatorPreview.vue'
+import { ARMS_LADDER, matchTimeOfDay } from '@/game/arenaModes'
+import { GAME_MODES, resolveGameMode } from '@/game/meta'
 import type { MatchEngine } from '@/game/match'
 import { setGameplayActive } from '@/game/mods/context'
-import type { FeedEntry, FeedKind, GameModeId, MatchHud, MatchResult } from '@/game/types'
+import { GADGETS, OPERATORS } from '@/game/operators'
+import type { FeedEntry, FeedKind, MatchHud, MatchResult } from '@/game/types'
 import { getCfWeapon } from '@/game/world/cf'
 import { CampusApp } from '@/game/world/three/campus'
 import { useGameStore } from '@/stores/game'
@@ -16,11 +19,9 @@ const route = useRoute()
 const router = useRouter()
 const store = useGameStore()
 
-const mode = computed<GameModeId>(() => {
-  const value = String(route.params.mode ?? 'classic') as GameModeId
-  return value in GAME_MODES ? value : 'classic'
-})
+const mode = computed(() => resolveGameMode(route.params.mode))
 const meta = computed(() => GAME_MODES[mode.value])
+const operator = computed(() => OPERATORS[store.operator])
 
 const container = ref<HTMLDivElement | null>(null)
 const appRef = shallowRef<CampusApp | null>(null)
@@ -39,11 +40,19 @@ let damageTimer = 0
 
 const phase = computed(() => hud.value?.phase ?? 'briefing')
 const showBriefing = computed(() => !result.value && (phase.value === 'briefing' || !hud.value))
-const loot = computed(() => ({
-  primary: getCfWeapon(store.loadout.primary),
-  secondary: getCfWeapon(store.loadout.secondary),
-  melee: getCfWeapon(store.loadout.melee),
-}))
+const loot = computed(() => {
+  const primary = getCfWeapon(store.loadout.primary, 'primary')
+  const secondary = getCfWeapon(store.loadout.secondary, 'secondary')
+  const melee = getCfWeapon(store.loadout.melee, 'melee')
+  if (mode.value === 'sniper') return [{ label: '限定武器', name: primary.tag === 'sniper' ? primary.name : getCfWeapon('barrett').name }]
+  if (mode.value === 'melee') return [{ label: '限定武器', name: melee.name }]
+  if (mode.value === 'arms') return [{ label: '阶梯起始武器', name: getCfWeapon(ARMS_LADDER[0]).name }]
+  return [
+    { label: '主武器', name: primary.name },
+    { label: '副武器', name: secondary.name },
+    { label: '近战', name: melee.name },
+  ]
+})
 
 function pushFeed(text: string, kind: FeedKind) {
   feedId += 1
@@ -78,9 +87,8 @@ async function bootstrap() {
   loading.value = true
   await nextTick()
   try {
-    const app = new CampusApp(container.value, {})
+    const app = new CampusApp(container.value, {}, { initialTime: matchTimeOfDay(mode.value) })
     app.setAutoTime(false)
-    app.setTimeOfDay(17.62)
     app.setSensitivity(store.sensitivity)
     appRef.value = app
     const match = app.startMatch(
@@ -107,6 +115,7 @@ async function bootstrap() {
         requestLock,
       },
       store.loadout,
+      { operator: store.operator, gadget: store.gadget },
     )
     matchRef.value = match
     loading.value = false
@@ -177,32 +186,38 @@ function formatTime(seconds: number) {
 
     <!-- 简报 -->
     <div v-if="showBriefing" class="overlay briefing" :style="{ '--accent': meta.accent }">
-      <div class="briefing__panel">
-        <div class="briefing__top">
-          <span class="briefing__tag">作战简报</span>
-          <span class="briefing__en">{{ meta.en }}</span>
-        </div>
-        <div class="briefing__title">
-          <ModeIcon :icon="meta.icon" :size="46" />
-          <div>
-            <h1>{{ meta.name }}</h1>
-            <p>{{ meta.tagline }}</p>
+      <div class="briefing__layout">
+        <div class="briefing__panel">
+          <div class="briefing__top">
+            <span class="briefing__tag">作战简报</span>
+            <span class="briefing__en">{{ meta.en }}</span>
           </div>
+          <div class="briefing__title">
+            <ModeIcon :icon="meta.icon" :size="46" />
+            <div>
+              <h1>{{ meta.name }}</h1>
+              <p>{{ meta.tagline }}</p>
+            </div>
+          </div>
+          <p class="briefing__desc">{{ meta.description }}</p>
+          <ul class="briefing__rules">
+            <li v-for="rule in meta.rules" :key="rule"><span></span>{{ rule }}</li>
+          </ul>
+          <div class="briefing__loot">
+            <div v-for="item in loot" :key="item.label"><span>{{ item.label }}</span><strong>{{ item.name }}</strong></div>
+          </div>
+          <div class="briefing__skill">
+            <span><kbd>F</kbd> {{ operator.active }}</span>
+            <span v-if="mode !== 'arms' && mode !== 'sniper' && mode !== 'melee'"><kbd>4</kbd> {{ GADGETS[store.gadget].name }}</span>
+            <span><kbd>Tab</kbd> 战绩</span>
+          </div>
+          <button class="cta" type="button" :disabled="loading" @click="beginBattle">
+            {{ loading ? '正在部署校园战场…' : '开始战斗' }}
+          </button>
+          <button class="ghost" type="button" @click="exitToLobby">返回大厅</button>
+          <p class="briefing__hint">点击开始后会锁定鼠标 · Esc 暂停</p>
         </div>
-        <p class="briefing__desc">{{ meta.description }}</p>
-        <ul class="briefing__rules">
-          <li v-for="rule in meta.rules" :key="rule"><span></span>{{ rule }}</li>
-        </ul>
-        <div class="briefing__loot">
-          <div><span>主武器</span><strong>{{ loot.primary.name }}</strong></div>
-          <div><span>副武器</span><strong>{{ loot.secondary.name }}</strong></div>
-          <div><span>近战</span><strong>{{ loot.melee.name }}</strong></div>
-        </div>
-        <button class="cta" type="button" :disabled="loading" @click="beginBattle">
-          {{ loading ? '正在部署校园战场…' : '开始战斗' }}
-        </button>
-        <button class="ghost" type="button" @click="exitToLobby">返回大厅</button>
-        <p class="briefing__hint">点击开始后会锁定鼠标 · Esc 暂停</p>
+        <OperatorPreview v-if="!loading && !fatal" :operator-id="store.operator" />
       </div>
     </div>
 
@@ -318,6 +333,27 @@ function formatTime(seconds: number) {
   background: radial-gradient(circle at 50% 40%, rgba(30, 40, 20, 0.55), rgba(3, 5, 8, 0.94));
 }
 
+.briefing {
+  overflow-y: auto;
+  place-items: safe center;
+}
+
+.briefing__layout {
+  display: grid;
+  justify-content: center;
+  width: min(920px, 100%);
+  row-gap: 14px;
+}
+
+.briefing__layout:has(.operator-preview) {
+  grid-template-columns: minmax(0, 560px) minmax(0, 340px);
+  column-gap: 18px;
+}
+
+@media (max-width: 720px) {
+  .briefing__layout:has(.operator-preview) { grid-template-columns: minmax(0, 560px); }
+}
+
 .briefing__panel,
 .panel {
   width: min(560px, 100%);
@@ -415,6 +451,25 @@ function formatTime(seconds: number) {
   font-size: 9px;
   letter-spacing: 2px;
   color: #6f8296;
+}
+
+.briefing__skill {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 9px 16px;
+  color: #b5ced9;
+  font-size: 11px;
+}
+
+.briefing__skill kbd {
+  display: inline-block;
+  min-width: 19px;
+  padding: 2px 4px;
+  margin-right: 3px;
+  text-align: center;
+  border: 1px solid #45616f;
+  border-radius: 3px;
+  color: #e3f2f9;
 }
 
 .briefing__loot strong {

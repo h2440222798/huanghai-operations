@@ -11,11 +11,15 @@ export interface EnemyFireRequest {
   origin: THREE.Vector3
   direction: THREE.Vector3
   spec: EnemySpec
+  attacker: EnemyEntity
+  target?: EnemyEntity
 }
 
 export interface EnemyHooks {
   onFire?: (request: EnemyFireRequest) => void
   onMelee?: (damage: number, enemy: EnemyEntity) => void
+  selectTarget?: (enemy: EnemyEntity, playerPosition: THREE.Vector3) => EnemyEntity | undefined
+  rangedProfile?: { preferredDistance: number; range: number; cooldownScale: number }
   onKilled?: (enemy: EnemyEntity, headshot: boolean) => void
 }
 
@@ -697,8 +701,8 @@ export class EnemyManager {
     const position = enemy.group.position
     const toPlayer = new THREE.Vector3(playerPosition.x - position.x, 0, playerPosition.z - position.z)
     const distance = toPlayer.length()
-    const preferred = PREFERRED_RANGE[spec.id]
-    const activeRange = FIRE_RANGE[spec.id]
+    const preferred = this.hooks.rangedProfile?.preferredDistance ?? PREFERRED_RANGE[spec.id]
+    const activeRange = this.hooks.rangedProfile?.range ?? FIRE_RANGE[spec.id]
 
     const direction = new THREE.Vector3()
     if (distance > 0.01) toPlayer.divideScalar(distance)
@@ -803,7 +807,7 @@ export class EnemyManager {
     return { distance, activeRange }
   }
 
-  update(delta: number, _elapsed: number, playerPosition: THREE.Vector3) {
+  update(delta: number, _elapsed: number, playerPosition: THREE.Vector3, stationary = false) {
     if (this.disposed) return
     for (let i = this.enemies.length - 1; i >= 0; i -= 1) {
       // 对局层可能在回调里清场（例如玩家阵亡直接结束回合），此时数组已缩短
@@ -834,13 +838,16 @@ export class EnemyManager {
         continue
       }
 
-      const { distance, activeRange } = this.moveEnemy(enemy, playerPosition, delta)
+      if (stationary) continue
+      const target = this.hooks.selectTarget?.(enemy, playerPosition)
+      const targetPosition = target?.group.position ?? playerPosition
+      const { distance, activeRange } = this.moveEnemy(enemy, targetPosition, delta)
 
       // 视线检测节流
       enemy.losTimer -= delta
       if (enemy.losTimer <= 0) {
         enemy.losTimer = 0.28 + Math.random() * 0.12
-        enemy.hasLineOfSight = this.lineOfSight(enemy, playerPosition)
+        enemy.hasLineOfSight = this.lineOfSight(enemy, targetPosition)
       }
 
       // 受击闪白衰减 + 血条健康色
@@ -861,14 +868,14 @@ export class EnemyManager {
         } else if (canSee && distance < activeRange && enemy.gunTip) {
           const origin = new THREE.Vector3()
           enemy.gunTip.getWorldPosition(origin)
-          const target = new THREE.Vector3(playerPosition.x, playerPosition.y + 1.15, playerPosition.z)
-          const direction = target.sub(origin).normalize()
+          const aim = new THREE.Vector3(targetPosition.x, targetPosition.y + 1.15, targetPosition.z)
+          const direction = aim.sub(origin).normalize()
           const spread = enemy.spec.id === 'skirmisher' ? 0.035 : 0.05
           direction.x += (Math.random() - 0.5) * spread
           direction.y += (Math.random() - 0.5) * spread * 0.6
           direction.z += (Math.random() - 0.5) * spread
-          this.hooks.onFire?.({ origin, direction: direction.normalize(), spec: enemy.spec })
-          enemy.attackTimer = this.rng.range(enemy.spec.fireDelay[0], enemy.spec.fireDelay[1])
+          this.hooks.onFire?.({ origin, direction: direction.normalize(), spec: enemy.spec, attacker: enemy, target })
+          enemy.attackTimer = this.rng.range(enemy.spec.fireDelay[0], enemy.spec.fireDelay[1]) * (this.hooks.rangedProfile?.cooldownScale ?? 1)
           enemy.attackAnimation = 0.18
           if (enemy.flash) {
             enemy.flash.visible = true

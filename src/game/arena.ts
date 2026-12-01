@@ -98,7 +98,7 @@ export class ArenaField implements BattleFieldLike {
   }
 
   /** 2D 线段是否不穿过任何建筑碰撞体（出生点通路检测） */
-  private hasClearPath(x1: number, z1: number, x2: number, z2: number): boolean {
+  hasClearPath(x1: number, z1: number, x2: number, z2: number): boolean {
     const dx = x2 - x1
     const dz = z2 - z1
     const len2 = dx * dx + dz * dz

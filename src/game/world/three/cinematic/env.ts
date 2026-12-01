@@ -18,12 +18,12 @@ export interface SkyEnvironment {
   update: (
     renderer: THREE.WebGLRenderer,
     sky: SkyLike,
-    opts: { night: number; dusk: number; dt: number; force?: boolean },
+    opts: { night: number; dusk: number; sunDir: THREE.Vector3; dt: number; force?: boolean },
   ) => THREE.Texture | null
   dispose: () => void
 }
 
-export function createSkyEnvironment(interval = 2.5): SkyEnvironment {
+export function createSkyEnvironment(): SkyEnvironment {
   const envScene = new THREE.Scene()
   let domeMesh: THREE.Mesh | null = null
   let cubeRT: THREE.WebGLCubeRenderTarget | null = null
@@ -34,17 +34,19 @@ export function createSkyEnvironment(interval = 2.5): SkyEnvironment {
   let cooldown = 0
   let lastNight = -1
   let lastDusk = -1
+  const lastSun = new THREE.Vector3()
 
   return {
     update(renderer, sky, opts) {
       cooldown -= opts.dt
-      const changed =
-        lastNight < 0 || Math.abs(opts.night - lastNight) > 0.07 || Math.abs(opts.dusk - lastDusk) > 0.07
-      if (!opts.force && !changed && cooldown > 0) return texture
+      const changed = !target || Math.abs(opts.night - lastNight) > 0.07
+        || Math.abs(opts.dusk - lastDusk) > 0.07 || lastSun.dot(opts.sunDir) < 0.999
+      if (!opts.force && (!changed || cooldown > 0)) return texture
 
-      cooldown = interval
+      cooldown = 2.5
       lastNight = opts.night
       lastDusk = opts.dusk
+      lastSun.copy(opts.sunDir)
 
       if (!domeMesh) {
         domeMesh = new THREE.Mesh(
@@ -55,7 +57,7 @@ export function createSkyEnvironment(interval = 2.5): SkyEnvironment {
         envScene.add(domeMesh)
       }
       if (!cubeRT) {
-        cubeRT = new THREE.WebGLCubeRenderTarget(256, {
+        cubeRT = new THREE.WebGLCubeRenderTarget(128, {
           type: THREE.HalfFloatType,
           generateMipmaps: false,
           colorSpace: THREE.LinearSRGBColorSpace,
@@ -75,10 +77,8 @@ export function createSkyEnvironment(interval = 2.5): SkyEnvironment {
         renderer.toneMapping = prevTone
       }
 
-      const next = pmrem!.fromCubemap(cubeRT!.texture)
-      target?.dispose()
-      target = next
-      texture = next.texture
+      target = pmrem.fromCubemap(cubeRT!.texture, target)
+      texture = target.texture
       return texture
     },
     dispose() {

@@ -226,15 +226,19 @@ export function makeRoadDashes(from: THREE.Vector2, to: THREE.Vector2, y = 0.245
   const mat = paint('#e8c93a', 0.65, 0)
   const dir = new THREE.Vector2(to.x - from.x, to.y - from.y)
   const len = dir.length()
+  const count = Math.max(0, Math.ceil((len - 6) / 9))
+  if (count === 0) return g
   dir.normalize()
-  const angle = Math.atan2(dir.y, dir.x)
-  for (let d = 3; d < len - 3; d += 9) {
-    const dash = new THREE.Mesh(new THREE.PlaneGeometry(4.2, 0.3), mat)
-    dash.rotation.x = -Math.PI / 2
-    dash.rotation.z = -angle
-    dash.position.set(from.x + dir.x * d, y, from.y + dir.y * d)
-    g.add(dash)
+  const dashes = new THREE.InstancedMesh(new THREE.PlaneGeometry(4.2, 0.3), mat, count)
+  const dash = new THREE.Object3D()
+  dash.rotation.set(-Math.PI / 2, 0, -Math.atan2(dir.y, dir.x))
+  for (let i = 0; i < count; i++) {
+    const distance = 3 + i * 9
+    dash.position.set(from.x + dir.x * distance, y, from.y + dir.y * distance)
+    dash.updateMatrix()
+    dashes.setMatrixAt(i, dash.matrix)
   }
+  g.add(dashes)
   return g
 }
 
@@ -350,16 +354,19 @@ export function makeParkingLot(x: number, z: number, w: number, d: number): THRE
   lot.receiveShadow = true
   g.add(lot)
   const lineMat = paint('#e8e8e6', 0.8, 0)
-  const count = Math.floor(w / 3)
-  for (let i = 0; i <= count; i++) {
-    const line = new THREE.Mesh(new THREE.PlaneGeometry(0.2, 2.4), lineMat)
-    line.rotation.x = -Math.PI / 2
-    line.position.set(x - w / 2 + i * 3, 0.17, z - d / 2 + 1.4)
-    g.add(line)
-    const line2 = line.clone()
-    line2.position.z = z + d / 2 - 1.4
-    g.add(line2)
+  const count = Math.floor(w / 3) + 1
+  const lines = new THREE.InstancedMesh(
+    new THREE.PlaneGeometry(0.2, 2.4).rotateX(-Math.PI / 2),
+    lineMat,
+    count * 2,
+  )
+  const transform = new THREE.Matrix4()
+  for (let i = 0; i < count; i++) {
+    const lineX = x - w / 2 + i * 3
+    lines.setMatrixAt(i, transform.makeTranslation(lineX, 0.17, z - d / 2 + 1.4))
+    lines.setMatrixAt(i + count, transform.makeTranslation(lineX, 0.17, z + d / 2 - 1.4))
   }
+  g.add(lines)
   return g
 }
 
