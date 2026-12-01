@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 
+import { GADGETS, OPERATORS } from '@/game/operators'
 import type { FeedEntry, MatchHud } from '@/game/types'
 
 const props = defineProps<{
@@ -15,6 +16,12 @@ const healthTone = computed(() => (props.hud.health > 60 ? 'ok' : props.hud.heal
 const allyRatio = computed(() => clamp01(props.hud.allyScore / Math.max(1, props.hud.allyTarget)))
 const enemyRatio = computed(() => clamp01(props.hud.enemyScore / Math.max(1, props.hud.allyTarget)))
 const planted = computed(() => props.hud.bomb?.state === 'planted')
+const operator = computed(() => OPERATORS[props.hud.operator])
+const gadget = computed(() => GADGETS[props.hud.gadget.id])
+const abilityText = computed(() => props.hud.ability.remaining > 0
+  ? `生效 ${Math.ceil(props.hud.ability.remaining)}s`
+  : props.hud.ability.cooldown > 0 ? `充能 ${Math.ceil(props.hud.ability.cooldown)}s` : '就绪')
+const gadgetAllowed = computed(() => !['arms', 'sniper', 'melee'].includes(props.hud.mode))
 
 function clamp01(value: number) {
   return Math.min(1, Math.max(0, value))
@@ -58,7 +65,8 @@ function percent(value: number | null | undefined) {
 </script>
 
 <template>
-  <div class="hud" :class="{ 'is-zoomed': hud.zoomed }">
+  <div class="hud" :class="{ 'is-zoomed': hud.zoomed }" :style="{ '--skill-color': operator.colors.light }">
+    <div v-if="hud.ability.remaining > 0" class="skill-glow"></div>
     <!-- 顶部比分 -->
     <div class="scorebar">
       <div class="scorebar__side scorebar__side--ally">
@@ -134,9 +142,10 @@ function percent(value: number | null | undefined) {
         <span class="bomb__tag">C4 已安放 · {{ hud.bomb.site }} 点</span>
         <strong class="bomb__timer">{{ Math.ceil(hud.bomb.timer) }}</strong>
         <div v-if="hud.bomb.defuseProgress > 0.02" class="bomb__defuse">
-          <span>敌人正在拆弹</span>
+          <span>{{ hud.bomb.defender ? '正在拆除 C4' : '敌人正在拆弹' }}</span>
           <i><b :style="{ width: `${Math.round(hud.bomb.defuseProgress * 100)}%` }"></b></i>
         </div>
+        <span v-else-if="hud.bomb.defender" class="bomb__hint">{{ hud.bomb.inSite ? '按住 E 拆除 C4' : '赶往 C4 所在包点' }}</span>
       </template>
       <template v-else-if="hud.bomb.plantProgress > 0.01">
         <span class="bomb__tag">正在安放 C4</span>
@@ -213,7 +222,7 @@ function percent(value: number | null | undefined) {
       </div>
       <div class="weapon__ammo">
         <strong>{{ hud.slot === 'melee' ? '—' : hud.ammo }}</strong>
-        <span v-if="hud.slot !== 'melee'">/ {{ hud.reserve }}</span>
+        <span v-if="hud.slot !== 'melee'">/ {{ hud.mode === 'training' ? '∞' : hud.reserve }}</span>
       </div>
       <div class="weapon__mag">
         <i v-for="n in Math.min(30, Math.max(6, Math.round(hud.magazineSize / 2)))" :key="n"
@@ -225,11 +234,35 @@ function percent(value: number | null | undefined) {
       </div>
       <div v-else-if="hud.lowAmmo" class="weapon__warn">弹药不足 · 按 R 换弹</div>
       <div class="weapon__slots">
-        <span :class="{ 'is-on': hud.slot === 'primary' }">1 主</span>
-        <span :class="{ 'is-on': hud.slot === 'secondary' }">2 副</span>
-        <span :class="{ 'is-on': hud.slot === 'melee' }">3 近</span>
+        <span v-if="hud.allowedSlots.includes('primary')" :class="{ 'is-on': hud.slot === 'primary' }">1 主</span>
+        <span v-if="hud.allowedSlots.includes('secondary')" :class="{ 'is-on': hud.slot === 'secondary' }">2 副</span>
+        <span v-if="hud.allowedSlots.includes('melee')" :class="{ 'is-on': hud.slot === 'melee' }">3 近</span>
       </div>
     </div>
+
+    <div class="combat-tools">
+      <div class="combat-tool combat-tool--skill" :class="{ 'is-active': hud.ability.remaining > 0 }">
+        <kbd>F</kbd>
+        <div><strong>{{ operator.active }}</strong><span>{{ abilityText }}</span></div>
+        <i :style="{ width: percent(hud.ability.remaining > 0 ? hud.ability.remaining / operator.duration : 1 - hud.ability.cooldown / operator.cooldown) }"></i>
+      </div>
+      <div v-if="gadgetAllowed" class="combat-tool">
+        <kbd>4</kbd>
+        <div><strong>{{ gadget.name }}</strong><span>{{ hud.gadget.inFlight ? '投掷中' : hud.mode === 'training' ? '不限次数' : `剩余 ${hud.gadget.count}` }}</span></div>
+      </div>
+    </div>
+
+    <section v-if="hud.scoreboard" class="match-scoreboard" aria-label="对局战绩">
+      <header><strong>{{ hud.modeName }} · 战绩</strong><span>命中 {{ hud.accuracy }}% · 爆头 {{ hud.headshots }}</span></header>
+      <table>
+        <thead><tr><th>排名</th><th>角色</th><th>击杀</th><th>阵亡</th></tr></thead>
+        <tbody>
+          <tr v-for="(row, index) in hud.scoreboard" :key="row.name" :class="{ 'is-player': row.player }">
+            <td>{{ index + 1 }}</td><td>{{ row.name }}{{ row.player ? ' · 你' : '' }}</td><td>{{ row.kills }}</td><td>{{ row.deaths }}</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
 
     <!-- 阵亡 -->
     <div v-if="hud.dead" class="dead">
@@ -240,6 +273,66 @@ function percent(value: number | null | undefined) {
 </template>
 
 <style scoped>
+.skill-glow {
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(ellipse at center, transparent 69%, color-mix(in srgb, var(--skill-color) 17%, transparent));
+}
+
+.combat-tools {
+  position: absolute;
+  bottom: 42px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  gap: 6px;
+}
+
+.combat-tool {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 106px;
+  padding: 7px 10px;
+  background: #08131deb;
+  border: 1px solid #355362;
+  color: #d6e9f6;
+}
+
+.combat-tool kbd { padding: 3px 5px; border: 1px solid #486674; border-radius: 3px; font-size: 11px; }
+.combat-tool div { display: grid; gap: 2px; }
+.combat-tool strong { font-size: 12px; white-space: nowrap; }
+.combat-tool span { font-size: 10px; color: #a4c2d0; }
+.combat-tool i { position: absolute; bottom: 0; left: 0; height: 2px; background: var(--skill-color); }
+.combat-tool--skill.is-active { border-color: var(--skill-color); }
+.radar__blip.radar__blip--scan { background: var(--skill-color); box-shadow: 0 0 6px var(--skill-color); }
+
+.match-scoreboard {
+  position: absolute;
+  z-index: 9;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  width: min(440px, calc(100% - 28px));
+  padding: 14px;
+  border: 1px solid #416675;
+  background: #09131ff7;
+  color: #ebf7ff;
+}
+
+.match-scoreboard header { display: flex; justify-content: space-between; gap: 10px; margin-bottom: 10px; font-size: 13px; }
+.match-scoreboard header span { color: #a5bdcc; }
+.match-scoreboard table { width: 100%; border-collapse: collapse; text-align: left; font-size: 12px; }
+.match-scoreboard th,
+.match-scoreboard td { padding: 6px; border-top: 1px solid #294557; }
+.match-scoreboard .is-player { color: var(--skill-color); }
+
+@media (max-width: 760px) {
+  .combat-tools { bottom: 123px; }
+  .combat-tool { min-width: 88px; padding: 6px; }
+}
+
 .hud {
   position: absolute;
   inset: 0;

@@ -3,25 +3,17 @@ import * as THREE from 'three'
 import { FULLSCREEN_VERT, GLSL_DEPTH, GLSL_NOISE, GLSL_TONE } from './glsl'
 
 /**
- * 电影级后期管线。
- *
- * 参考项目的画面之所以像"3A"，很大一部分来自这条链：
- *   HDR 场景 → 半分辨率 SSAO → 体积光束 → 多级泛光 → AgX/ACES 合成
- *   （含镜头污渍、太阳耀斑、色散、暗角、颗粒）→ FXAA
- * 并且整条链在 HDR 线性空间里跑，最后才做一次色调映射。
- *
- * 另外这里还接管了"大气透视"：three 的 Fog 是均匀的，做不出逆光时地平线
- * 那一层暖雾；所以场景不设 fog，而是在合成阶段按深度 + 视线方向解析计算。
+ * HDR 场景 → 半分辨率 SSAO / 光束 / 泛光 → 大气透视与 AgX/ACES 合成 → FXAA。
+ * 天空、场景和枪模在线性空间合成，输出前统一做色调映射。
  */
 
 export type PostQuality = 'low' | 'medium' | 'high' | 'ultra'
 
 export interface PostFrameState {
   time: number
-  dt: number
   sunDir: THREE.Vector3
   sunColor: THREE.Color
-  /** 太阳是否在地平线上（0/1） */
+  /** 太阳贴近地平线时的可见度（0–1） */
   sunOn: number
   /** 雾/大气颜色（背光侧） */
   fogColor: THREE.Color
@@ -37,6 +29,7 @@ export interface PostFrameState {
   saturation: number
   fade: number
   night: number
+  dusk: number
 }
 
 const QUALITY_SETTINGS: Record<PostQuality, { aoTaps: number; ao: boolean; shafts: boolean; bloomLevels: number; maxPixelRatio: number }> = {
@@ -45,6 +38,7 @@ const QUALITY_SETTINGS: Record<PostQuality, { aoTaps: number; ao: boolean; shaft
   high: { aoTaps: 12, ao: true, shafts: true, bloomLevels: 4, maxPixelRatio: 1.75 },
   ultra: { aoTaps: 16, ao: true, shafts: true, bloomLevels: 5, maxPixelRatio: 2 },
 }
+const BLOOM_MIP_WEIGHT = 0.7
 
 class FullScreenPass {
   readonly material: THREE.ShaderMaterial
@@ -67,12 +61,8 @@ class FullScreenPass {
     this.scene.add(this.mesh)
   }
 
-  render(renderer: THREE.WebGLRenderer, target: THREE.WebGLRenderTarget | null, clear = true) {
+  render(renderer: THREE.WebGLRenderer, target: THREE.WebGLRenderTarget | null) {
     renderer.setRenderTarget(target)
-    if (clear) {
-      renderer.setClearColor(0x000000, 0)
-      renderer.clear(true, false, false)
-    }
     renderer.render(this.scene, this.camera)
   }
 
@@ -136,44 +126,44 @@ const SHAFT_FRAG = /* glsl */ `
   varying vec2 vUv;
   uniform sampler2D tScene, tDepth;
   uniform vec2 uSunUv;
-  uniform float uSunOn, uIntensity, uAspect, uThreshold, uNight;
   ${GLSL_NOISE}
 
-  // 屏幕空间太阳光束：沿"像素→太阳"方向累积明亮的天空像素。
-  // 不是真正的体积散射，但在逆光场景里观感非常接近，且只要 24 次采样。
+  // 沿视线到太阳的屏幕方向累积亮天空，场景几何提供遮挡。
   void main(){
-    if (uSunOn < 0.001) { gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0); return; }
     vec2 delta = (uSunUv - vUv) / 24.0;
-    vec2 uv = vUv;
     float j = ign(gl_FragCoord.xy) * 0.9 + 0.05;
-    uv += delta * j;
+    vec2 uv = vUv + delta * j;
     vec3 acc = vec3(0.0);
     float w = 1.0;
     float wsum = 0.0;
     for (int i = 0; i < 24; i++) {
-      vec3 c = texture2D(tScene, clamp(uv, vec2(0.001), vec2(0.999))).rgb;
-      float d = texture2D(tDepth, clamp(uv, vec2(0.001), vec2(0.999))).r;
-      float sky = step(0.99985, d);
-      float b = max(luma(c) - uThreshold, 0.0);
-      acc += c * b * w * mix(0.12, 1.0, sky);
+      float sky = step(1.0, texture2D(tDepth, uv).r);
+      vec3 c = texture2D(tScene, uv).rgb;
+      float strength = smoothstep(0.65, 2.2, luma(c)) * sky;
+      acc += min(c, vec3(2.4)) * strength * w;
       wsum += w;
       w *= 0.955;
       uv += delta;
     }
-    acc /= max(wsum, 1e-4);
-    gl_FragColor = vec4(acc * uIntensity * mix(0.55, 1.0, uNight), 1.0);
+    float screenFade = 1.0 - smoothstep(0.15, 0.85, length(uSunUv - vUv));
+    gl_FragColor = vec4(acc / wsum * screenFade, 1.0);
   }
 `
 
 const BLOOM_PRE_FRAG = /* glsl */ `
   precision highp float;
   varying vec2 vUv;
-  uniform sampler2D tSrc;
-  uniform float uThreshold, uSoftKnee;
+  uniform sampler2D tSrc, tOverlay;
+  uniform float uThreshold, uSoftKnee, uOverlayOn;
   ${GLSL_NOISE}
   void main(){
-    vec3 c = min(texture2D(tSrc, vUv).rgb, vec3(80.0));
-    float br = max(c.r, max(c.g, c.b));
+    vec3 c = texture2D(tSrc, vUv).rgb;
+    if (uOverlayOn > 0.5) {
+      vec4 overlay = texture2D(tOverlay, vUv);
+      c = c * (1.0 - overlay.a) + overlay.rgb;
+    }
+    c = clamp(c, vec3(0.0), vec3(24.0));
+    float br = mix(luma(c), max(c.r, max(c.g, c.b)), 0.32);
     float knee = uThreshold * uSoftKnee + 1e-4;
     float soft = clamp(br - uThreshold + knee, 0.0, 2.0 * knee);
     soft = soft * soft / (4.0 * knee);
@@ -232,79 +222,53 @@ const COMPOSITE_FRAG = /* glsl */ `
   precision highp float;
   varying vec2 vUv;
 
-  uniform sampler2D tScene, tBloom, tAO, tShaft, tDepth;
+  uniform sampler2D tScene, tOverlay, tBloom, tAO, tShaft, tDepth;
   uniform vec2 uRes, uHalfRes, uSunUv;
   uniform mat4 uInvViewProj;
   uniform vec3 uCamPos, uSunCol, uFogColor, uFogSun, uSunDir;
-  uniform float uAspect, uTime, uExposure, uBloom, uShafts, uVignette, uCA, uGrain;
-  uniform float uSaturation, uFade, uNight, uFogDensity, uFogHeight, uAoOn, uAoStrength, uSunOn;
+  uniform float uAspect, uTime, uExposure, uBloom, uShafts, uVignette, uGrain, uOverlayOn;
+  uniform float uSaturation, uFade, uNight, uDusk, uFogDensity, uFogHeight, uAoOn, uAoStrength, uSunOn;
   ${GLSL_NOISE}
   ${GLSL_TONE}
   ${GLSL_DEPTH}
 
-  float skyToSun(vec3 d){
-    vec2 a = normalize(d.xz + vec2(1e-5));
-    vec2 b = normalize(uSunDir.xz + vec2(1e-5));
-    return clamp(dot(a, b) * 0.5 + 0.5, 0.0, 1.0);
+  vec3 flare(vec2 uv, vec2 sun, float visibility){
+    vec2 p = (uv - 0.5) * vec2(uAspect, 1.0);
+    vec2 s = (sun - 0.5) * vec2(uAspect, 1.0);
+    vec2 delta = p - s;
+    float r = length(delta);
+    float glow = 0.052 * exp(-r * 5.8) + 0.090 * exp(-r * 34.0);
+    float streak = exp(-abs(delta.y) * 260.0 - abs(delta.x) * 10.0) * 0.038;
+    float ghost = exp(-length(p + s * 0.54) * 40.0) * smoothstep(0.03, 0.3, length(s));
+    return (uSunCol * (glow + streak) + vec3(0.055, 0.088, 0.1) * ghost) * visibility;
   }
 
-  vec3 flare(vec2 uv, vec2 sun, float vis){
-    vec2 asp = vec2(uAspect, 1.0);
-    vec2 p = (uv - 0.5) * asp;
-    vec2 s = (sun - 0.5) * asp;
-    vec2 dv = p - s;
-    float r = length(dv);
-    vec3 c = vec3(0.0);
-    float ang = atan(dv.y, dv.x);
-    float spikes = pow(abs(cos(ang * 3.0 + 0.4)), 24.0) + 0.6 * pow(abs(cos(ang * 4.0 - 1.1)), 40.0);
-    // 遮光眩光 + 柔和衍射星芒（强度压住，别把画面糊白）
-    c += uSunCol * (0.010 / (r * r * 9.0 + 0.010) + 0.055 * exp(-r * 3.6));
-    c += uSunCol * spikes * 0.16 * exp(-r * 6.0);
-    // 太阳—画面中心连线上的鬼影（小、淡，避免盖住枪模）
-    vec3 g = vec3(0.0);
-    float k0 = length(p + s * 0.38);  g += vec3(0.30, 0.75, 0.55) * smoothstep(0.048, 0.032, k0) * 0.030;
-    float k1 = length(p + s * 0.82);  g += vec3(0.85, 0.45, 0.25) * smoothstep(0.026, 0.016, k1) * 0.045;
-    float k2 = length(p + s * 1.35);  g += vec3(0.35, 0.50, 0.95) * smoothstep(0.090, 0.065, k2) * 0.022;
-    float k3 = length(p - s * 0.45);  g += vec3(0.80, 0.70, 0.35) * smoothstep(0.018, 0.010, k3) * 0.040;
-    float hr = length(p + s * 0.15);
-    g += vec3(0.45, 0.55, 0.85) * exp(-pow((hr - 0.52) * 16.0, 2.0)) * 0.020 * smoothstep(0.1, 0.5, length(s));
-    c += g * uSunCol * 1.6;
-    return c * vis;
+  // 指数高度雾沿射线积分，抬高镜头后仍能看见贴地雾带。
+  vec3 applyAtmosphere(vec3 color, float depth){
+    vec4 world = uInvViewProj * vec4(vUv * 2.0 - 1.0, depth * 2.0 - 1.0, 1.0);
+    vec3 end = world.xyz / world.w;
+    vec3 ray = end - uCamPos;
+    float dist = length(ray);
+    vec2 height = max(vec2(uCamPos.y, end.y), vec2(0.0)) / uFogHeight;
+    vec2 density = exp(-height);
+    float span = height.y - height.x;
+    float average = abs(span) > 0.01 ? (density.x - density.y) / span : 0.5 * (density.x + density.y);
+    float fog = 1.0 - exp(-uFogDensity * dist * average);
+    float forward = max(dot(ray / max(dist, 1e-4), uSunDir), 0.0);
+    float glow = (0.24 * forward * forward + 0.76 * pow(forward, 8.0)) * (1.0 - uNight);
+    return mix(color, mix(uFogColor, uFogSun, glow), min(fog, 0.92));
   }
 
   void main(){
-    vec2 c = vUv - 0.5;
-    vec2 ac = c * vec2(uAspect, 1.0);
-    float r2 = dot(ac, ac) / (0.25 * (uAspect * uAspect + 1.0));
-
-    // 径向色散（很轻，只在边缘可见）
-    vec2 off = c * r2 * uCA;
-    vec3 col = vec3(
-      texture2D(tScene, vUv + off).r,
-      texture2D(tScene, vUv).g,
-      texture2D(tScene, vUv - off).b
-    );
-
+    vec2 centered = vUv - 0.5;
+    vec2 aspectUv = centered * vec2(uAspect, 1.0);
+    float radius = dot(aspectUv, aspectUv) / (0.25 * (uAspect * uAspect + 1.0));
+    vec3 col = texture2D(tScene, vUv).rgb;
     float d = texture2D(tDepth, vUv).r;
-    float z = viewZ(min(d, 0.999999));
-
-    /* ---------------- 大气透视（按深度解析积分） ---------------- */
-    if (d < 0.99999) {
-      vec4 wp4 = uInvViewProj * vec4(vUv * 2.0 - 1.0, d * 2.0 - 1.0, 1.0);
-      vec3 wp = wp4.xyz / max(wp4.w, 1e-6);
-      vec3 rd = normalize(wp - uCamPos);
-      float dist = length(wp - uCamPos);
-      // 指数高度雾：低处浓、高处淡；沿视线取平均高度，成本比真体积积分低两个数量级
-      float hAvg = max(0.5 * (uCamPos.y + wp.y), 0.0);
-      float tau = uFogDensity * dist * exp(-hAvg / uFogHeight);
-      float f = 1.0 - exp(-tau);
-      float ts = skyToSun(rd);
-      vec3 fogCol = mix(uFogColor, uFogSun, pow(ts, 4.0));
-      col = mix(col, fogCol, clamp(f, 0.0, 0.92));
-    }
+    float z = viewZ(d);
 
     /* ---------------- SSAO（半分辨率联合双边升采样） ---------------- */
-    if (uAoOn > 0.5 && d < 0.99999) {
+    if (uAoOn > 0.5 && z < 420.0) {
       vec2 hp = vUv * uHalfRes - 0.5;
       vec2 fr = fract(hp);
       vec2 base = (floor(hp) + 0.5) / uHalfRes;
@@ -328,44 +292,45 @@ const COMPOSITE_FRAG = /* glsl */ `
       col *= mix(vec3(a), vec3(1.0), vec3(0.0, 0.03, 0.07));
     }
 
-    /* ---------------- 泛光 + 光束 ---------------- */
-    vec3 bloom = texture2D(tBloom, vUv).rgb;
-    col += bloom * uBloom;
-    col += texture2D(tShaft, vUv).rgb * uShafts * vec3(1.0, 0.86, 0.68);
+    if (d < 1.0) col = applyAtmosphere(col, d);
+    if (uShafts > 0.0) col += texture2D(tShaft, vUv).rgb * uShafts;
 
-    // 太阳耀斑：被遮挡时（太阳不在天空像素上）自动消失
-    float vis = uSunOn * step(0.99985, texture2D(tDepth, clamp(uSunUv, vec2(0.001), vec2(0.999))).r);
-    if (vis > 0.002) col += flare(vUv, uSunUv, vis) * 0.9;
+    // 枪模与场景共用调色和泛光。枪模颜色以预乘 alpha 的形式保存在 HDR 目标中。
+    if (uOverlayOn > 0.5) {
+      vec4 overlay = texture2D(tOverlay, vUv);
+      col = col * (1.0 - overlay.a) + overlay.rgb;
+    }
+    col += texture2D(tBloom, vUv).rgb * uBloom;
 
-    col = max(col, vec3(0.0));
+    if (uSunOn > 0.002) {
+      vec2 px = 2.5 / uRes;
+      float sky = step(1.0, texture2D(tDepth, uSunUv).r) * 2.0;
+      sky += step(1.0, texture2D(tDepth, uSunUv + vec2(px.x, 0.0)).r);
+      sky += step(1.0, texture2D(tDepth, uSunUv - vec2(px.x, 0.0)).r);
+      sky += step(1.0, texture2D(tDepth, uSunUv + vec2(0.0, px.y)).r);
+      sky += step(1.0, texture2D(tDepth, uSunUv - vec2(0.0, px.y)).r);
+      float sunCore = luma(texture2D(tScene, uSunUv).rgb);
+      float vis = sky / 6.0 * smoothstep(1.5, 4.5, sunCore) * uSunOn;
+      col += flare(vUv, uSunUv, vis);
+    }
 
-    /* ---------------- 色调映射 ---------------- */
-    col *= uExposure;
-    col = mix(slAces(col), slAgx(col), 0.62);
+    col = max(col, vec3(0.0)) * uExposure;
+    col = mix(slAces(col), slAgx(col), 0.69);
 
-    /* ---------------- 调色 ---------------- */
+    // 冷色暗部与暖色高光分开处理，并在接近白点时减弱染色。
     float l = luma(col);
-    vec3 sh = vec3(0.90, 1.00, 1.06), hi = vec3(1.06, 1.0, 0.94);
-    col *= mix(sh, hi, smoothstep(0.03, 0.55, l));
-    col = mix(col, col * col * (3.0 - 2.0 * col), 0.28);
-    col = col * 0.996 + vec3(0.0025, 0.0035, 0.0045);
-
-    l = luma(col);
-    col = mix(vec3(l), col, uSaturation);
-
-    // 暗角
-    float vig = uVignette;
-    float vr = smoothstep(0.10, 1.05, r2);
-    col *= 1.0 - vig * vr * vr * (3.0 - 2.0 * vr);
-
-    col *= 1.0 - uFade;
+    float shadows = (1.0 - smoothstep(0.018, 0.32, l)) * mix(0.55, 1.0, uNight);
+    float highlights = smoothstep(0.16, 0.66, l) * (1.0 - smoothstep(0.72, 1.0, l)) * uDusk;
+    col *= vec3(1.0) + vec3(-0.070, 0.018, 0.095) * shadows
+                      + vec3(0.10, 0.018, -0.09) * highlights;
+    col = mix(vec3(luma(col)), col, uSaturation);
+    col *= (1.0 - uVignette * smoothstep(0.23, 1.0, radius)) * (1.0 - uFade);
     col = toSRGB(clamp(col, 0.0, 1.0));
 
-    // 胶片颗粒（在 display space 加，避免暗部被放大）
-    float g = (ign(gl_FragCoord.xy + fract(uTime) * 137.0) - 0.5);
-    col += g * uGrain * (1.0 - 0.6 * luma(col));
-
-    gl_FragColor = vec4(col, luma(col));
+    float displayLuma = luma(col);
+    float grain = ign(gl_FragCoord.xy + fract(uTime) * 137.0) - 0.5;
+    col = clamp(col + grain * uGrain * (1.0 - 0.6 * displayLuma), 0.0, 1.0);
+    gl_FragColor = vec4(col, displayLuma);
   }
 `
 
@@ -401,7 +366,7 @@ const FXAA_FRAG = /* glsl */ `
                  + texture2D(tSrc, vUv + vec2(-1.0, 0.0) * uTexel).rgb) * 0.25;
       col += (col - blur) * uSharpen;
     }
-    gl_FragColor = vec4(col, 1.0);
+    gl_FragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
   }
 `
 
@@ -412,6 +377,7 @@ export class CinematicPost {
   private settings: (typeof QUALITY_SETTINGS)[PostQuality]
 
   private sceneRT!: THREE.WebGLRenderTarget
+  private overlayRT: THREE.WebGLRenderTarget | null = null
   private compRT!: THREE.WebGLRenderTarget
   private aoRT!: THREE.WebGLRenderTarget
   private shaftRT!: THREE.WebGLRenderTarget
@@ -461,17 +427,14 @@ export class CinematicPost {
       tScene: { value: null },
       tDepth: { value: null },
       uSunUv: { value: new THREE.Vector2(0.5, 0.5) },
-      uSunOn: { value: 0 },
-      uIntensity: { value: 1 },
-      uAspect: { value: 1 },
-      uThreshold: { value: 1.1 },
-      uNight: { value: 0 },
     })
 
     this.prePass = new FullScreenPass(this.renderer, BLOOM_PRE_FRAG, {
       tSrc: { value: null },
+      tOverlay: { value: null },
+      uOverlayOn: { value: 0 },
       uThreshold: { value: 1.0 },
-      uSoftKnee: { value: 0.6 },
+      uSoftKnee: { value: 0.48 },
     })
 
     this.downPass = new FullScreenPass(this.renderer, BLOOM_DOWN_FRAG, {
@@ -483,7 +446,7 @@ export class CinematicPost {
     this.upPass = new FullScreenPass(this.renderer, BLOOM_UP_FRAG, {
       tLow: { value: null },
       uTexel: { value: new THREE.Vector2() },
-      uScale: { value: 1 },
+      uScale: { value: BLOOM_MIP_WEIGHT },
     })
     this.upPass.material.blending = THREE.AdditiveBlending
     this.upPass.material.transparent = true
@@ -491,6 +454,8 @@ export class CinematicPost {
 
     this.compPass = new FullScreenPass(this.renderer, COMPOSITE_FRAG, {
       tScene: { value: null },
+      tOverlay: { value: null },
+      uOverlayOn: { value: 0 },
       tBloom: { value: null },
       tAO: { value: null },
       tShaft: { value: null },
@@ -510,11 +475,11 @@ export class CinematicPost {
       uBloom: { value: 0.55 },
       uShafts: { value: 0.5 },
       uVignette: { value: 0.32 },
-      uCA: { value: 0.0016 },
       uGrain: { value: 0.022 },
       uSaturation: { value: 1.06 },
       uFade: { value: 0 },
       uNight: { value: 0 },
+      uDusk: { value: 0 },
       uAoOn: { value: this.settings.ao ? 1 : 0 },
       uAoStrength: { value: 0.85 },
       uSunOn: { value: 0 },
@@ -527,7 +492,7 @@ export class CinematicPost {
     this.fxaaPass = new FullScreenPass(this.renderer, FXAA_FRAG, {
       tSrc: { value: null },
       uTexel: { value: new THREE.Vector2() },
-      uSharpen: { value: 0.18 },
+      uSharpen: { value: 0.085 },
     })
   }
 
@@ -538,13 +503,14 @@ export class CinematicPost {
     this.aoPass.material.defines = { AO_TAPS: this.settings.aoTaps }
     this.aoPass.material.needsUpdate = true
     this.compPass.material.uniforms.uAoOn!.value = this.settings.ao ? 1 : 0
-    if (this.width > 1) this.setSize(this.width, this.height)
+    this.fxaaPass.material.uniforms.uSharpen!.value = q === 'low' ? 0 : 0.085
+    if (this.sceneRT) this.resizeBloomChain()
   }
 
   setSize(width: number, height: number) {
     const w = Math.max(2, Math.floor(width))
     const h = Math.max(2, Math.floor(height))
-    if (w === this.width && h === this.height && this.sceneRT) return
+    if (w === this.width && h === this.height) return
     this.width = w
     this.height = h
     this.disposeTargets()
@@ -592,25 +558,29 @@ export class CinematicPost {
     })
     this.shaftRT.texture.colorSpace = THREE.LinearSRGBColorSpace
 
-    this.bloomMips = []
-    let mw = hw
-    let mh = hh
-    for (let i = 0; i < this.settings.bloomLevels; i++) {
-      const rt = new THREE.WebGLRenderTarget(Math.max(1, mw), Math.max(1, mh), {
+    this.resizeBloomChain()
+  }
+
+  private resizeBloomChain() {
+    while (this.bloomMips.length > this.settings.bloomLevels) this.bloomMips.pop()!.dispose()
+    for (let i = this.bloomMips.length; i < this.settings.bloomLevels; i++) {
+      const rt = new THREE.WebGLRenderTarget(
+        Math.max(1, Math.floor(this.width / 2 ** (i + 1))),
+        Math.max(1, Math.floor(this.height / 2 ** (i + 1))), {
         type: THREE.HalfFloatType,
         format: THREE.RGBAFormat,
         depthBuffer: false,
       })
       rt.texture.colorSpace = THREE.LinearSRGBColorSpace
       this.bloomMips.push(rt)
-      mw = Math.floor(mw / 2)
-      mh = Math.floor(mh / 2)
     }
   }
 
   private disposeTargets() {
     this.sceneRT?.depthTexture?.dispose()
     this.sceneRT?.dispose()
+    this.overlayRT?.dispose()
+    this.overlayRT = null
     this.compRT?.dispose()
     this.aoRT?.dispose()
     this.shaftRT?.dispose()
@@ -637,28 +607,35 @@ export class CinematicPost {
     renderer.clear(true, true, false)
     renderer.render(scene, camera)
 
-    // 第一人称枪模画进同一张 HDR 图：这样它和场景共享曝光、泛光和调色，
-    // 不会出现"枪亮一档"的贴纸感
+    // 两台相机各用自己的深度缓冲，避免枪模渲染覆盖场景深度。
     if (overlay) {
-      renderer.clearDepth()
+      this.overlayRT ??= new THREE.WebGLRenderTarget(this.width, this.height, {
+        type: THREE.HalfFloatType,
+        colorSpace: THREE.LinearSRGBColorSpace,
+        depthBuffer: true,
+      })
+      renderer.setRenderTarget(this.overlayRT)
+      renderer.clear(true, true, false)
       renderer.render(overlay.scene, overlay.camera)
     }
+    const overlayTexture = overlay ? this.overlayRT!.texture : null
 
     const tanHalfY = Math.tan(THREE.MathUtils.degToRad(camera.fov * 0.5))
-    const tanHalf = new THREE.Vector2(tanHalfY * camera.aspect, tanHalfY)
 
     // ---- 2. 太阳屏幕坐标（同时用于耀斑和光束） ----
     this.tmpV.copy(state.sunDir).multiplyScalar(100).add(camera.position).project(camera)
     this.sunUv.set(this.tmpV.x * 0.5 + 0.5, this.tmpV.y * 0.5 + 0.5)
-    const behind = this.tmpV.z > 1
-    const sunOn = behind || state.sunOn <= 0.001 ? 0 : 1
+    const edge = Math.min(this.sunUv.x, this.sunUv.y, 1 - this.sunUv.x, 1 - this.sunUv.y)
+    const sunOn = this.tmpV.z >= -1 && this.tmpV.z <= 1
+      ? state.sunOn * THREE.MathUtils.smoothstep(edge, -0.04, 0.025)
+      : 0
 
     // ---- 3. SSAO ----
     if (this.settings.ao) {
       const u = this.aoPass.material.uniforms
       u.tDepth!.value = this.sceneRT.depthTexture
       u.uTexel!.value.set(1 / this.aoRT.width, 1 / this.aoRT.height)
-      u.uTanHalf!.value.copy(tanHalf)
+      u.uTanHalf!.value.set(tanHalfY * camera.aspect, tanHalfY)
       u.uAspect!.value = camera.aspect
       u.uNear!.value = camera.near
       u.uFar!.value = camera.far
@@ -666,21 +643,21 @@ export class CinematicPost {
     }
 
     // ---- 4. 体积光束（半分辨率） ----
-    if (this.settings.shafts) {
+    const shafts = this.settings.shafts ? state.shafts * sunOn : 0
+    if (shafts > 0) {
       const u = this.shaftPass.material.uniforms
       u.tScene!.value = this.sceneRT.texture
       u.tDepth!.value = this.sceneRT.depthTexture
       u.uSunUv!.value.copy(this.sunUv)
-      u.uSunOn!.value = sunOn
-      u.uAspect!.value = camera.aspect
-      u.uNight!.value = state.night
       this.shaftPass.render(renderer, this.shaftRT)
     }
 
     // ---- 5. 泛光链 ----
     const pre = this.prePass.material.uniforms
     pre.tSrc!.value = this.sceneRT.texture
-    pre.uThreshold!.value = 1.05
+    pre.tOverlay!.value = overlayTexture
+    pre.uOverlayOn!.value = overlayTexture ? 1 : 0
+    pre.uThreshold!.value = 1.2 / state.exposure
     this.prePass.render(renderer, this.bloomMips[0]!)
 
     for (let i = 1; i < this.bloomMips.length; i++) {
@@ -694,16 +671,17 @@ export class CinematicPost {
       const u = this.upPass.material.uniforms
       u.tLow!.value = this.bloomMips[i]!.texture
       u.uTexel!.value.set(1 / this.bloomMips[i]!.width, 1 / this.bloomMips[i]!.height)
-      u.uScale!.value = 1.0
-      this.upPass.render(renderer, this.bloomMips[i - 1]!, false)
+      this.upPass.render(renderer, this.bloomMips[i - 1]!)
     }
 
     // ---- 6. 合成 ----
     const cu = this.compPass.material.uniforms
     cu.tScene!.value = this.sceneRT.texture
+    cu.tOverlay!.value = overlayTexture
+    cu.uOverlayOn!.value = overlayTexture ? 1 : 0
     cu.tBloom!.value = this.bloomMips[0]!.texture
-    cu.tAO!.value = this.aoRT.texture
-    cu.tShaft!.value = this.shaftRT.texture
+    cu.tAO!.value = this.settings.ao ? this.aoRT.texture : null
+    cu.tShaft!.value = shafts > 0 ? this.shaftRT.texture : null
     cu.tDepth!.value = this.sceneRT.depthTexture
     cu.uRes!.value.set(this.width, this.height)
     cu.uHalfRes!.value.set(this.aoRT.width, this.aoRT.height)
@@ -716,13 +694,14 @@ export class CinematicPost {
     cu.uFogDensity!.value = state.fogDensity
     cu.uFogHeight!.value = state.fogHeight
     cu.uExposure!.value = state.exposure
-    cu.uBloom!.value = state.bloom
-    cu.uShafts!.value = state.shafts
+    cu.uBloom!.value = state.bloom * (1 - BLOOM_MIP_WEIGHT) / (1 - BLOOM_MIP_WEIGHT ** this.bloomMips.length)
+    cu.uShafts!.value = shafts
     cu.uVignette!.value = state.vignette
     cu.uGrain!.value = state.grain
     cu.uSaturation!.value = state.saturation
     cu.uFade!.value = state.fade
     cu.uNight!.value = state.night
+    cu.uDusk!.value = state.dusk
     cu.uTime!.value = state.time
     cu.uAspect!.value = camera.aspect
     cu.uCamPos!.value.copy(camera.position)

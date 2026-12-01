@@ -31,11 +31,14 @@ import {
 } from './world/cf'
 
 import { ArenaField } from './arena'
+import { ARENA_KILL_GOALS, ARMS_LADDER, FREE_CALLSIGNS, isArenaMode } from './arenaModes'
 import { AreaMarker, BlastWave, BombProp, type Owner } from './markers'
 import { AllySquad } from './squad'
 import { getModeMeta } from './meta'
 import { getModBalance, type ModBalance } from './mods/balance'
 import { emitModEvent } from './mods/bus'
+import { GADGETS, OPERATORS, resolveGadget, resolveOperator, type GadgetId, type OperatorId } from './operators'
+import { TacticalEquipment } from './tacticalEquipment'
 import type { BombState, CaptureState, FeedKind, GameModeId, MatchHud, MatchPhase, MatchResult, WaveState } from './types'
 import { CF_ENEMY_HP_SCALE, PICKUP_CHANCE, TOTAL_WAVES, enemyAlias, makeWavePlan, type WavePlan } from './waves'
 
@@ -58,6 +61,7 @@ export interface MatchOptions extends MatchCallbacks {
   colliders: CircleCollider[]
   bounds: FpsBounds
   isGrounded: () => boolean
+  isCrouched?: () => boolean
   playerSpeed: () => number
   /** 第一人称朝向（雷达旋转用） */
   getYaw: () => number
@@ -66,6 +70,8 @@ export interface MatchOptions extends MatchCallbacks {
   /** 把玩家瞬移到某个平面坐标（复活 / 换回合） */
   teleport: (x: number, z: number, yaw?: number) => void
   loadout?: Partial<CfLoadout> | null
+  operator?: OperatorId
+  gadget?: GadgetId
 }
 
 interface WeaponState {
@@ -94,6 +100,7 @@ const BOMB_ROUND_TIME = 130
 const BOMB_TIMER = 45
 const BOMB_PLANT_TIME = 3.4
 const BOMB_DEFUSE_TIME = 10
+const PLAYER_DEFUSE_TIME = 5
 const BOMB_SITE_RADIUS = 9
 const BIO_SURVIVE = 240
 const DELTA_TIME = 480
@@ -104,6 +111,9 @@ const SPEED_COOLDOWN = 0.32
 
 export class MatchEngine {
   readonly mode: GameModeId
+  readonly operator: OperatorId
+  private ability = { active: 0, cooldown: 0 }
+  private equipment: TacticalEquipment
   private options: MatchOptions
   private meta: ReturnType<typeof getModeMeta>
   private renderer: THREE.WebGLRenderer
@@ -162,6 +172,14 @@ export class MatchEngine {
 
   /* 模式状态 */
   private classic = { ally: 0, enemy: 0, spawnTimer: 0 }
+  private arenaSpawn = 0
+  private ladderIndex = 0
+  private rangePositions: THREE.Vector3[] = []
+  private rangeTargets = new Map<number, EnemyEntity>()
+  private freeRivals = FREE_CALLSIGNS.map((name) => ({
+    name, kills: 0, deaths: 0, entity: null as EnemyEntity | null,
+  }))
+  private rivalKiller: number | null = null
   private bomb = {
     round: 1,
     wins: 0,
@@ -172,6 +190,7 @@ export class MatchEngine {
     plantProgress: 0,
     defuseProgress: 0,
     inSite: false,
+    defender: false,
   }
   private bombSites: { id: 'A' | 'B'; marker: AreaMarker; position: THREE.Vector3 }[] = []
   private bombProp: BombProp | null = null
@@ -199,11 +218,12 @@ export class MatchEngine {
   private enemyBase = new THREE.Vector3()
   private center = new THREE.Vector3()
   /** 友军造成的击杀不记到玩家头上 */
-  private allyDamage = new Set<number>()
+  private allyDamage = false
 
   constructor(options: MatchOptions) {
     this.options = options
     this.mode = options.mode
+    this.operator = resolveOperator(options.operator)
     this.meta = getModeMeta(options.mode)
     this.renderer = options.renderer
     this.scene = options.scene
@@ -217,10 +237,13 @@ export class MatchEngine {
       onFire: (request) => this.onEnemyFire(request),
       onMelee: (damage) => this.hurtPlayer(damage, '近战'),
       onKilled: (enemy, headshot) => this.onEnemyKilled(enemy, headshot),
+      selectTarget: this.mode === 'free' ? (enemy, player) => this.selectFreeTarget(enemy, player) : undefined,
+      rangedProfile: this.mode === 'sniper' ? { preferredDistance: 26, range: 65, cooldownScale: 1.9 } : undefined,
     })
     this.effects = new BattleEffects(this.scene)
+    this.equipment = new TacticalEquipment(this.scene, resolveGadget(options.gadget), this.mode === 'training')
     this.audio = new CfAudio()
-    this.viewmodel = new CfViewModel(this.renderer)
+    this.viewmodel = new CfViewModel(this.renderer, OPERATORS[this.operator].colors)
     // 电影级管线里枪模进了 HDR 场景，灯光压一档才不会比世界亮一截
     this.viewmodel.setLightScale(0.52)
 
@@ -228,7 +251,9 @@ export class MatchEngine {
     this.scene.add(this.muzzleLight)
 
     const loadout = resolveCfLoadout(options.loadout)
-    const primary = getCfWeapon(loadout.primary, 'primary')
+    let primary = getCfWeapon(loadout.primary, 'primary')
+    if (this.mode === 'sniper' && primary.tag !== 'sniper') primary = getCfWeapon('barrett')
+    if (this.mode === 'arms') primary = getCfWeapon(ARMS_LADDER[0])
     const secondary = getCfWeapon(loadout.secondary, 'secondary')
     const melee = getCfWeapon(loadout.melee, 'melee')
     this.inventory = {
@@ -236,10 +261,11 @@ export class MatchEngine {
       secondary: { spec: secondary, mag: secondary.magazine, reserve: secondary.reserve },
       melee: { spec: melee, mag: 0, reserve: 0 },
     }
-    this.viewmodel.setWeapon(primary)
+    if (this.mode === 'melee') this.slot = this.lastSlot = 'melee'
+    this.viewmodel.setWeapon(this.activeSpec)
     this.viewmodel.startDraw()
-    this.drawTimer = primary.drawTime
-    this.fireCooldown = primary.drawTime
+    this.drawTimer = this.activeSpec.drawTime
+    this.fireCooldown = this.drawTimer
 
     document.addEventListener('keydown', this.onKeyDown)
     document.addEventListener('keyup', this.onKeyUp)
@@ -261,6 +287,13 @@ export class MatchEngine {
   private setupMode() {
     this.allyBase = this.field.findOpenArea(this.center.x, this.center.z + 92, 8)
     this.enemyBase = this.field.findOpenArea(this.center.x, this.center.z - 92, 8)
+
+    if (isArenaMode(this.mode)) {
+      this.clock = this.meta.duration
+      if (this.mode === 'training') this.setupRange()
+      else this.teleportPlayer(this.allyBase, this.yawTo(this.allyBase, this.center))
+      return
+    }
 
     switch (this.mode) {
       case 'classic': {
@@ -418,6 +451,11 @@ export class MatchEngine {
         this.banner('三角洲行动 · 征服战', '占领 A / B / C 三点，耗尽红方票数', 'info')
         break
       default:
+        if (isArenaMode(this.mode)) {
+          this.phase = 'combat'
+          this.clock = this.meta.duration
+          this.banner(this.meta.name, this.meta.objective, 'info')
+        }
         break
     }
     emitModEvent('match:start', {
@@ -438,6 +476,7 @@ export class MatchEngine {
     if (document.pointerLockElement) document.exitPointerLock()
     this.phase = 'paused'
     this.triggerHeld = false
+    this.keys.clear()
     this.hasFiredThisTrigger = false
     this.zoomed = false
     this.spin = 0
@@ -453,9 +492,12 @@ export class MatchEngine {
     if (this.phase === 'combat') {
       this.clock = Math.max(0, this.clock - dt)
       this.updateMode(dt)
-      this.enemies.update(dt, this.elapsed, this.camera.position)
-      this.collectPickups()
-      this.squad?.update(dt, this.camera.position, this.field)
+      if (this.phase === 'combat') {
+        this.updateAbilities(dt)
+        this.enemies.update(dt, this.elapsed, this.camera.position, this.mode === 'training')
+        this.collectPickups()
+        this.squad?.update(dt, this.camera.position, this.field)
+      }
     } else if (this.phase === 'intermission') {
       // 只有挑战模式用 intermission 等下一波，其它模式的中场各自处理
       if (this.mode === 'challenge') {
@@ -521,8 +563,7 @@ export class MatchEngine {
   }
 
   /**
-   * 枪模叠加层交给后期渲染器，画进同一张 HDR 场景。
-   * 这样枪身的曝光、泛光、色调和世界完全一致，而不是一张贴纸。
+   * 枪模使用独立相机和深度缓冲，在 HDR 阶段与场景合成并共享调色和泛光。
    */
   get overlay(): { scene: THREE.Scene; camera: THREE.PerspectiveCamera } | null {
     if (this.disposed) return null
@@ -557,6 +598,7 @@ export class MatchEngine {
     this.viewmodel.dispose()
     this.enemies.dispose()
     this.effects.dispose()
+    this.equipment.dispose()
     this.field.dispose()
     this.squad?.dispose()
     this.bombSites.forEach((site) => site.marker.dispose())
@@ -622,6 +664,11 @@ export class MatchEngine {
       losses: this.bomb.losses,
       round: this.bomb.round,
       wave: this.challenge.wave,
+      operator: this.operator,
+      ability: { ...this.ability },
+      gadget: this.equipment.count,
+      weapon: this.activeSpec.id,
+      defender: this.bomb.defender,
     }
   }
 
@@ -645,6 +692,7 @@ export class MatchEngine {
         this.updateDelta(dt)
         break
       default:
+        if (isArenaMode(this.mode)) this.updateArenaMode(dt, ARENA_KILL_GOALS[this.mode])
         break
     }
   }
@@ -668,6 +716,83 @@ export class MatchEngine {
     }
   }
 
+  private setupRange() {
+    const start = this.allyBase
+    const candidates = [[0, -18], [7, -26], [-7, -28], [12, -35], [-12, -37], [0, -43]]
+    for (const [dx, dz] of candidates) {
+      const target = this.field.findOpenArea(start.x + dx!, start.z + dz!, 1.5, 36)
+      if (!this.field.hasClearPath(start.x, start.z, target.x, target.z)) continue
+      if (!this.rangePositions.some((point) => point.distanceToSquared(target) < 16)) this.rangePositions.push(target)
+    }
+    if (!this.rangePositions.length) this.rangePositions.push(this.field.spawnAround(this.rng, start, 14, 25))
+    this.teleportPlayer(start, this.yawTo(start, this.rangePositions[0]!))
+  }
+
+  private updateArenaMode(dt: number, goal: number) {
+    const bestRival = this.mode === 'free' ? Math.max(...this.freeRivals.map((rival) => rival.kills)) : 0
+    if (this.stats.kills >= goal) {
+      this.finish(true, this.mode === 'arms' ? '五阶武器全部通过' : `完成 ${goal} 次击倒`)
+      return
+    }
+    if (bestRival >= goal || this.clock <= 0) {
+      const first = this.mode === 'free' && this.buildScoreboard()[0]?.player === true
+      this.finish(first, this.mode === 'free' ? '个人排行已结算' : '时间结束，训练记录已保存到结算面板')
+      return
+    }
+    if (this.mode === 'arms') this.updateLadder()
+
+    this.arenaSpawn = Math.max(0, this.arenaSpawn - dt)
+    if (this.arenaSpawn > 0) return
+    this.arenaSpawn = 0.85
+    if (this.mode === 'training') {
+      this.rangePositions.forEach((position, index) => {
+        if (!this.rangeTargets.get(index)?.alive) {
+          this.rangeTargets.set(index, this.spawnEnemy('grunt', { hpScale: 0.85, at: position }))
+        }
+      })
+    } else if (this.mode === 'free') {
+      for (const rival of this.freeRivals) {
+        if (rival.entity?.alive) continue
+        rival.entity = this.spawnEnemy('grunt', { hpScale: 1.2, damageScale: 1.16 })
+        break
+      }
+    } else if (this.enemies.aliveCount < (this.mode === 'sniper' ? 4 : 5)) {
+      if (this.mode === 'melee') {
+        this.spawnEnemy('brute', {
+          hpScale: 0.62, speedScale: 1.8, damageScale: 0.72,
+          at: this.field.spawnPoint(this.rng, 8, 17),
+        })
+      } else {
+        this.spawnEnemy('grunt', { hpScale: 0.92, damageScale: this.mode === 'sniper' ? 2.65 : 0.9 })
+      }
+    }
+  }
+
+  private updateLadder() {
+    const index = Math.min(ARMS_LADDER.length - 1, Math.floor(this.stats.kills / 2))
+    if (index === this.ladderIndex) return
+    this.ladderIndex = index
+    const spec = getCfWeapon(ARMS_LADDER[index]!)
+    this.inventory[spec.slot] = { spec, mag: spec.magazine, reserve: spec.reserve }
+    this.switchSlot(spec.slot, true)
+    this.banner(`武器升级 · 第 ${index + 1} 阶`, spec.cn, 'good')
+  }
+
+  private selectFreeTarget(enemy: EnemyEntity, player: THREE.Vector3) {
+    const position = enemy.group.position
+    let target: EnemyEntity | undefined
+    let nearest = this.player.dead ? 90 ** 2 : position.distanceToSquared(player)
+    for (const rival of this.freeRivals) {
+      const candidate = rival.entity
+      if (!candidate?.active || !candidate.alive || candidate === enemy) continue
+      const distance = position.distanceToSquared(candidate.group.position)
+      if (distance >= nearest) continue
+      target = candidate
+      nearest = distance
+    }
+    return target
+  }
+
   /* ---------------- 爆破模式 ---------------- */
 
   private startBombRound(round: number, first = false) {
@@ -678,16 +803,36 @@ export class MatchEngine {
     this.bomb.plantProgress = 0
     this.bomb.defuseProgress = 0
     this.bomb.inSite = false
+    this.bomb.defender = round % 2 === 0
     this.clock = BOMB_ROUND_TIME
     this.phase = 'combat'
     this.player.dead = false
     this.player.health = 100
     this.player.armor = 100
     this.player.respawnTimer = 0
+    this.ability = { active: 0, cooldown: 0 }
+    this.equipment.reset()
+    this.refillLoadout()
+    this.keys.clear()
     this.bombProp?.hide()
     this.bombGate = { timer: 0, next: null }
     this.bombSites.forEach((site) => site.marker.setLabel(`${site.id} 爆破点`, ''))
     this.enemies.clear()
+    if (this.bomb.defender) {
+      const site = this.bombSites[round === 2 ? 0 : 1]!
+      const spawn = this.field.findOpenArea(site.position.x, site.position.z + 24, 3)
+      this.teleportPlayer(spawn, this.yawTo(spawn, site.position))
+      this.bomb.site = site.id
+      this.plantBomb(site.position, site.id)
+      for (let i = 0; i < 3; i++) {
+        this.spawnEnemy(i === 0 ? 'skirmisher' : 'grunt', {
+          hpScale: 0.81, damageScale: 0.84,
+          at: this.field.spawnAround(this.rng, site.position, 7, 15),
+        })
+      }
+      if (!first) this.pushHud()
+      return
+    }
     this.teleportPlayer(this.field.findOpenArea(this.center.x + 10, this.center.z + 74, 6), 0)
     this.banner(`第 ${round} 回合`, `A / B 点任选，安放 C4 后引爆`, 'info')
     this.feed(`第 ${round} 回合开始 · 2 分 10 秒`, 'objective')
@@ -717,7 +862,6 @@ export class MatchEngine {
       } else if (this.bomb.plantProgress > 0) {
         this.bomb.plantProgress = Math.max(0, this.bomb.plantProgress - dt * 0.6)
       }
-      this.clock = Math.max(0, this.clock - dt)
       if (this.clock <= 0) {
         this.endBombRound(false, '回合时间耗尽，C4 未安放')
         return
@@ -729,6 +873,22 @@ export class MatchEngine {
     } else if (this.bomb.state === 'planted') {
       this.bomb.timer = Math.max(0, this.bomb.timer - dt)
       const bombPos = this.bombProp?.group.position ?? this.camera.position
+      if (this.bomb.timer <= 0) {
+        this.detonate()
+        return
+      }
+
+      if (this.bomb.defender) {
+        this.bomb.inSite = Math.hypot(playerPos.x - bombPos.x, playerPos.z - bombPos.z) <= 3.6
+        this.bomb.defuseProgress = this.bomb.inSite && this.keys.has('KeyE')
+          ? Math.min(1, this.bomb.defuseProgress + dt / PLAYER_DEFUSE_TIME)
+          : 0
+        if (this.bomb.defuseProgress >= 1) {
+          this.bomb.state = 'defused'
+          this.endBombRound(true, '回防成功，C4 已拆除')
+        }
+        return
+      }
 
       // 敌人拆弹：站在 C4 旁边持续 7 秒
       let defusing = false
@@ -742,6 +902,7 @@ export class MatchEngine {
       if (defusing) {
         this.bomb.defuseProgress += dt / BOMB_DEFUSE_TIME
         if (this.bomb.defuseProgress >= 1) {
+          this.bomb.state = 'defused'
           this.endBombRound(false, 'C4 被潜伏者拆除')
           return
         }
@@ -754,10 +915,6 @@ export class MatchEngine {
         this.spawnEnemy(this.rng.next() < 0.5 ? 'grunt' : 'brute', { hpScale: 0.9, damageScale: 0.95 })
       }
 
-      if (this.bomb.timer <= 0) {
-        this.detonate()
-        return
-      }
     } else if (this.bomb.state === 'exploded' || this.bomb.state === 'defused') {
       // 结算动画期间静默
     }
@@ -769,8 +926,13 @@ export class MatchEngine {
     this.bomb.plantProgress = 1
     this.bomb.defuseProgress = 0
     this.bombProp?.place(position)
-    this.bombSites.forEach((s) => s.marker.setLabel(`${s.id} 爆破点`, s.id === site ? 'C4 已安放' : '已失守'))
+    this.bombSites.forEach((s) => s.marker.setLabel(`${s.id} 爆破点`, s.id === site ? 'C4 已安放' : '安全'))
     this.audio.pickup()
+    if (this.bomb.defender) {
+      this.banner('回防残局', `${site} 点已失守，赶在引爆前拆弹`, 'warn')
+      this.feed(`第 ${this.bomb.round} 回合 · 前往 ${site} 点拆除 C4`, 'objective')
+      return
+    }
     this.banner('C4 已安放', `${site} 点 · 守住 45 秒`, 'warn')
     this.feed(`C4 已在 ${site} 点安放，守住 45 秒！`, 'objective')
     this.stats.score += 250
@@ -780,9 +942,8 @@ export class MatchEngine {
     this.bomb.state = 'exploded'
     const position = this.bombProp?.group.position.clone() ?? this.camera.position.clone()
     this.blast?.fire(position)
-    this.audio.victory()
     this.bombProp?.hide()
-    this.endBombRound(true, 'C4 引爆成功')
+    this.endBombRound(!this.bomb.defender, this.bomb.defender ? '拆弹超时，C4 已引爆' : 'C4 引爆成功')
   }
 
   private endBombRound(won: boolean, reason: string) {
@@ -791,7 +952,8 @@ export class MatchEngine {
     if (won) this.bomb.wins += 1
     else this.bomb.losses += 1
     this.enemies.clear()
-    this.bomb.state = won ? 'exploded' : 'defused'
+    this.bombProp?.hide()
+    this.bomb.inSite = false
     this.triggerHeld = false
     if (won) {
       this.stats.score += 500
@@ -1000,13 +1162,24 @@ export class MatchEngine {
   }
 
   private allyDamageEnemy(id: number, amount: number) {
-    this.allyDamage.add(id)
-    this.enemies.damage(id, amount * this.balance.allyDamage, 'body')
+    this.allyDamage = true
+    try {
+      this.enemies.damage(id, amount * this.balance.allyDamage, 'body')
+    } finally {
+      this.allyDamage = false
+    }
   }
 
   private onEnemyKilled(enemy: EnemyEntity, headshot: boolean) {
-    const byAlly = this.allyDamage.has(enemy.id)
-    this.allyDamage.delete(enemy.id)
+    const byAlly = this.allyDamage
+    const fallenRival = this.freeRivals.find((rival) => rival.entity === enemy)
+    if (fallenRival) fallenRival.deaths++
+    if (this.rivalKiller !== null) {
+      const winner = this.freeRivals[this.rivalKiller]!
+      winner.kills++
+      this.feed(`${winner.name} 击倒了 ${fallenRival?.name ?? '对手'}`, 'info')
+      return
+    }
 
     if (byAlly) {
       this.stats.score += Math.round(enemy.spec.score * 0.4)
@@ -1025,6 +1198,7 @@ export class MatchEngine {
     }
 
     this.stats.kills += 1
+    if (this.operator === 'tide') this.player.armor = Math.min(100, this.player.armor + 8)
     if (headshot) this.stats.headshots += 1
 
     this.streak += 1
@@ -1042,7 +1216,7 @@ export class MatchEngine {
       this.audio.streak(this.streak)
       this.feed(`${label}！ 连杀 ×${this.streak}`, 'streak')
     }
-    const alias = enemyAlias(this.mode, enemy.spec.id)
+    const alias = fallenRival?.name ?? (this.mode === 'training' ? '训练靶标' : enemyAlias(this.mode, enemy.spec.id))
     this.feed(`[${this.activeSpec.name}] ${headshot ? '爆头击杀' : '击杀'} ${alias}${headshot ? ' 💥' : ''}`, headshot ? 'headshot' : 'kill')
     this.effects.killBurst(enemy.group.position.clone().setY(1.1), '#ff7a4d')
     emitModEvent('enemy:killed', {
@@ -1060,20 +1234,41 @@ export class MatchEngine {
     if (roll < PICKUP_CHANCE.health * pickupScale) kind = 'health'
     else if (roll < (PICKUP_CHANCE.health + PICKUP_CHANCE.armor) * pickupScale) kind = 'armor'
     else if (roll < (PICKUP_CHANCE.health + PICKUP_CHANCE.armor + PICKUP_CHANCE.ammo) * pickupScale) kind = 'ammo'
-    if (kind) this.effects.spawnPickup(enemy.group.position.clone(), kind, '#4da3ff')
+    if (kind && this.mode !== 'training') this.effects.spawnPickup(enemy.group.position.clone(), kind, '#4da3ff')
   }
 
   private onEnemyFire(request: EnemyFireRequest) {
     if (this.phase !== 'combat') return
+    if (request.target) {
+      const position = request.target.group.position
+      const end = position.clone().add(new THREE.Vector3(0, 1.15, 0))
+      const shooter = this.freeRivals.findIndex((rival) => rival.entity === request.attacker)
+      if (shooter < 0 || !this.field.hasClearPath(request.origin.x, request.origin.z, end.x, end.z)) return
+      this.effects.tracer(request.origin, end, '#e1a673', 0.085)
+      if (this.rng.next() < 0.69 * (this.equipment.obscures(request.origin, end) ? 0.28 : 1)) {
+        this.rivalKiller = shooter
+        try {
+          this.enemies.damage(request.target.id, request.spec.damage * 1.42, 'body')
+        } finally {
+          this.rivalKiller = null
+        }
+      }
+      return
+    }
+    if (this.player.dead) return
     const from = request.origin.clone()
     const to = this.camera.position.clone()
     const distance = from.distanceTo(to)
     this.effects.tracer(from, to, '#ff9a5c', 0.09)
     this.audio.enemyShot(distance < 16)
     const dodge = cfClamp(this.playerSpeedXZ / 26, 0, 1) * 0.45
-    const chance = cfClamp(0.6 - distance * 0.006 - dodge, 0.1, 0.68)
+    const chance = cfClamp(0.6 - distance * 0.006 - dodge, 0.1, 0.68) * (this.equipment.obscures(from, to) ? 0.28 : 1)
     if (this.rng.next() < chance) {
       this.hurtPlayer(request.spec.damage, '远程')
+      if (this.mode === 'free' && this.player.dead) {
+        const shooter = this.freeRivals.find((rival) => rival.entity === request.attacker)
+        if (shooter) shooter.kills++
+      }
     } else {
       this.effects.impact(to.clone().add(new THREE.Vector3(0, -0.3, 0)), new THREE.Vector3(0, 1, 0), '#ffd27a', false)
     }
@@ -1086,7 +1281,8 @@ export class MatchEngine {
 
   private hurtPlayerRaw(rawDamage: number, source: string) {
     this.lastHurtAt = this.elapsed
-    const result = cfApplyArmor(rawDamage, this.player.health, this.player.armor, 0.7)
+    const reducedDamage = this.operator === 'tide' && this.ability.active > 0 ? rawDamage * 0.58 : rawDamage
+    const result = cfApplyArmor(reducedDamage, this.player.health, this.player.armor, 0.7)
     this.player.health = result.health
     this.player.armor = result.armor
     this.audio.hurt()
@@ -1106,6 +1302,7 @@ export class MatchEngine {
 
   private onPlayerDeath() {
     this.player.dead = true
+    this.ability.active = 0
     this.stats.deaths += 1
     this.triggerHeld = false
     this.hasFiredThisTrigger = false
@@ -1118,6 +1315,13 @@ export class MatchEngine {
         this.player.respawnTimer = 3
         this.banner('你被击杀', '3 秒后复活', 'warn')
         this.feed(`你被击杀 · 潜伏者 +1 分`, 'warn')
+        break
+      case 'free':
+      case 'arms':
+      case 'sniper':
+      case 'melee':
+        this.player.respawnTimer = 3
+        this.banner('你被击倒', '3 秒后复活', 'warn')
         break
       case 'delta':
         this.delta.ally = Math.max(0, this.delta.ally - 3)
@@ -1146,6 +1350,8 @@ export class MatchEngine {
     this.player.dead = false
     this.player.health = 100
     this.player.armor = 100
+    this.equipment.reset()
+    if (isArenaMode(this.mode)) this.refillLoadout()
     const base = this.mode === 'delta' ? this.pickAllySpawnPoint() : this.allyBase
     const angle = this.rng.next() * Math.PI * 2
     const spot = this.field.findOpenArea(base.x + Math.cos(angle) * 6, base.z + Math.sin(angle) * 6, 2)
@@ -1165,8 +1371,9 @@ export class MatchEngine {
     for (const kind of picked) {
       this.audio.pickup()
       if (kind === 'health') {
-        this.player.health = Math.min(100, this.player.health + 25)
-        this.feed('拾取医疗包 +25 HP', 'pickup')
+        const recovery = this.operator === 'ember' ? 37 : 25
+        this.player.health = Math.min(100, this.player.health + recovery)
+        this.feed(`拾取医疗包 +${recovery} HP`, 'pickup')
       } else if (kind === 'armor') {
         this.player.armor = Math.min(100, this.player.armor + 30)
         this.feed('拾取护甲 +30', 'pickup')
@@ -1194,6 +1401,75 @@ export class MatchEngine {
         point.marker.setLabelVisible(Math.hypot(eye.x - point.position.x, eye.z - point.position.z) > 22)
       }
     }
+  }
+
+  private activateAbility() {
+    if (this.player.dead || this.ability.cooldown > 0) return
+    const operator = OPERATORS[this.operator]
+    if (this.operator === 'ember' && this.player.health >= 100 && this.mode !== 'training') {
+      this.feed('生命值已满，急救未消耗', 'info')
+      return
+    }
+    this.ability.active = operator.duration
+    this.ability.cooldown = operator.cooldown
+    this.effects.pulse(this.camera.position.clone().setY(0.19), operator.colors.light, 6, 0.74)
+    this.audio.pickup()
+    this.feed(`${operator.name} · ${operator.active}已开启`, 'objective')
+    this.pushHud()
+  }
+
+  private updateAbilities(dt: number) {
+    this.ability.cooldown = Math.max(0, this.ability.cooldown - dt)
+    if (this.ability.active > 0 && this.operator === 'ember' && !this.player.dead) {
+      this.player.health = Math.min(100, this.player.health + 7 * Math.min(dt, this.ability.active))
+    }
+    this.ability.active = Math.max(0, this.ability.active - dt)
+
+    const impact = this.equipment.update(dt, this.field)
+    if (!impact) return
+    const id = this.equipment.id
+    const config = GADGETS[id]
+    const radius = id === 'disrupt' ? 10 : 7
+    this.effects.pulse(impact, config.color, radius, 0.8)
+    if (id === 'smoke') return
+    for (const enemy of this.enemies.list) {
+      if (!enemy.alive || !enemy.active) continue
+      const position = enemy.group.position
+      const distance = position.distanceTo(impact)
+      if (distance > radius || !this.field.hasClearPath(impact.x, impact.z, position.x, position.z)) continue
+      if (id === 'disrupt') {
+        enemy.attackTimer = Math.max(enemy.attackTimer, 5)
+        enemy.attackAnimation = 0
+      } else {
+        const push = position.clone().sub(impact).setY(0).normalize()
+        if (this.mode !== 'training') {
+          position.addScaledVector(push, 1.5 * (1 - distance / radius))
+          this.field.resolveCollisions(position, enemy.spec.bodyRadius)
+        }
+        this.enemies.damage(enemy.id, 62 * (1 - 0.68 * distance / radius), 'body')
+      }
+    }
+  }
+
+  private get allowedSlots(): readonly CfSlot[] {
+    if (this.mode === 'arms') return [this.slot]
+    if (this.mode === 'sniper') return ['primary']
+    if (this.mode === 'melee') return ['melee']
+    return CF_SLOT_ORDER
+  }
+
+  private get gadgetAllowed() {
+    return this.mode !== 'arms' && this.mode !== 'melee' && this.mode !== 'sniper'
+  }
+
+  private refillLoadout() {
+    for (const slot of this.allowedSlots) {
+      const state = this.inventory[slot]
+      state.mag = state.spec.magazine
+      state.reserve = state.spec.reserve
+    }
+    this.reloading = false
+    this.viewmodel.cancelReload()
   }
 
   /* ============================== 武器 ============================== */
@@ -1229,9 +1505,9 @@ export class MatchEngine {
       if (this.reloadTimer <= 0) {
         this.reloading = false
         const need = spec.magazine - state.mag
-        const take = Math.min(need, state.reserve)
+        const take = this.mode === 'training' ? need : Math.min(need, state.reserve)
         state.mag += take
-        state.reserve -= take
+        if (this.mode !== 'training') state.reserve -= take
       }
     }
 
@@ -1274,7 +1550,18 @@ export class MatchEngine {
     const fovScale = 1 + (zoomFov - 1) * this.zoomAmount
     const lookScale = 1 - 0.5 * this.zoomAmount
     const moveScale = 1 - (1 - (spec.zoomMove ?? 1)) * this.zoomAmount
-    this.options.setAim(fovScale, lookScale, moveScale)
+    this.options.setAim(fovScale, lookScale, moveScale * (this.operator === 'gale' && this.ability.active > 0 ? 1.32 : 1))
+  }
+
+  private spreadFor(spec: CfWeaponSpec, zoomed: boolean) {
+    const spread = cfSpread(spec, {
+      moving: this.playerSpeedXZ > 1.5,
+      airborne: !this.options.isGrounded(),
+      shotsFired: this.burstIndex,
+      zoomed,
+      bloom: this.bloom,
+    })
+    return spread * (this.operator === 'echo' && zoomed ? 0.76 : 1) * (this.options.isCrouched?.() ? 0.78 : 1)
   }
 
   private fireWeapon() {
@@ -1319,13 +1606,7 @@ export class MatchEngine {
     const up = new THREE.Vector3(0, 1, 0).applyQuaternion(this.camera.quaternion)
     const kicked = cfApplyRecoilToDirection(dir, right, up, kick)
 
-    const spread = cfSpread(spec, {
-      moving: this.playerSpeedXZ > 1.5,
-      airborne: !this.options.isGrounded(),
-      shotsFired: this.burstIndex,
-      zoomed: this.zoomAmount > 0.5,
-      bloom: this.bloom,
-    })
+    const spread = this.spreadFor(spec, this.zoomAmount > 0.5)
     const spreadRad = degToRad(spread)
     const angle = this.rng.next() * Math.PI * 2
     const radius = Math.sqrt(this.rng.next()) * spreadRad
@@ -1421,17 +1702,17 @@ export class MatchEngine {
     const state = this.activeState
     const spec = state.spec
     if (spec.slot === 'melee' || this.reloading || this.drawTimer > 0) return
-    if (state.mag >= spec.magazine || state.reserve <= 0) return
+    if (state.mag >= spec.magazine || (state.reserve <= 0 && this.mode !== 'training')) return
     this.reloading = true
     this.zoomed = false
-    this.reloadDuration = spec.reloadTime + (state.mag === 0 ? 0.18 : 0)
+    this.reloadDuration = (spec.reloadTime + (state.mag === 0 ? 0.18 : 0)) * (this.operator === 'gale' ? 0.82 : 1)
     this.reloadTimer = this.reloadDuration
     this.viewmodel.startReload(this.reloadDuration)
     this.audio.reload(spec)
   }
 
-  private switchSlot(slot: CfSlot) {
-    if (slot === this.slot || !this.inventory[slot]) return
+  private switchSlot(slot: CfSlot, force = false) {
+    if (!force && (slot === this.slot || !this.allowedSlots.includes(slot))) return
     const next = this.inventory[slot]
     this.lastSlot = this.slot
     this.slot = slot
@@ -1461,16 +1742,29 @@ export class MatchEngine {
 
   private onKeyDown = (e: KeyboardEvent) => {
     if (this.phase !== 'combat') return
+    if (e.code === 'Tab') {
+      e.preventDefault()
+      if (!e.repeat) {
+        this.keys.add(e.code)
+        this.pushHud()
+      }
+      return
+    }
+    if (this.player.dead || e.repeat) return
     if (e.code === 'Digit1') this.switchSlot('primary')
     else if (e.code === 'Digit2') this.switchSlot('secondary')
     else if (e.code === 'Digit3') this.switchSlot('melee')
     else if (e.code === 'KeyQ') this.switchSlot(this.lastSlot)
     else if (e.code === 'KeyR') this.startReload()
+    else if (e.code === 'KeyF') this.activateAbility()
+    else if (e.code === 'Digit4') {
+      if (this.gadgetAllowed && this.equipment.launch(this.camera)) this.pushHud()
+    }
     else this.keys.add(e.code)
   }
 
   private onKeyUp = (e: KeyboardEvent) => {
-    this.keys.delete(e.code)
+    if (this.keys.delete(e.code) && e.code === 'Tab') this.pushHud()
   }
 
   private onMouseMove = (e: MouseEvent) => {
@@ -1526,7 +1820,7 @@ export class MatchEngine {
     else this.audio.defeat()
     if (document.pointerLockElement) document.exitPointerLock()
 
-    const lines: { label: string; value: string }[] = []
+    const lines: { label: string; value: string }[] = [{ label: '出战角色', value: OPERATORS[this.operator].name }]
     if (this.mode === 'classic') {
       lines.push({ label: '团队比分', value: `蓝 ${this.classic.ally} : 红 ${this.classic.enemy}` })
     } else if (this.mode === 'bomb') {
@@ -1537,6 +1831,11 @@ export class MatchEngine {
       lines.push({ label: '坚守波次', value: `${this.challenge.wave} / ${TOTAL_WAVES}` })
     } else if (this.mode === 'delta') {
       lines.push({ label: '最终票数', value: `蓝 ${Math.ceil(this.delta.ally)} : 红 ${Math.ceil(this.delta.enemy)}` })
+    } else if (this.mode === 'free') {
+      const rank = this.buildScoreboard().findIndex((entry) => entry.player) + 1
+      lines.push({ label: '个人排行', value: `第 ${rank} 名 / 5` })
+    } else if (isArenaMode(this.mode)) {
+      lines.push({ label: '击倒进度', value: `${this.stats.kills} / ${ARENA_KILL_GOALS[this.mode]}` })
     }
 
     const summary: MatchResult = {
@@ -1569,13 +1868,7 @@ export class MatchEngine {
     const state = this.activeState
     const spec = state.spec
     const zoomedNow = this.zoomAmount > 0.5 && spec.zoomFov !== undefined
-    const spread = cfSpread(spec, {
-      moving: this.playerSpeedXZ > 1.5,
-      airborne: !this.options.isGrounded(),
-      shotsFired: this.burstIndex,
-      zoomed: zoomedNow,
-      bloom: this.bloom,
-    })
+    const spread = this.spreadFor(spec, zoomedNow)
     const spreadPx = cfSpreadPx(spread, this.camera.fov, this.renderer.domElement.clientHeight || 720)
     const streakActive = this.streakTimer > 0 && this.streak >= 2
 
@@ -1583,6 +1876,11 @@ export class MatchEngine {
       mode: this.mode,
       modeName: this.meta.name,
       phase: this.phase,
+      operator: this.operator,
+      ability: { remaining: this.ability.active, cooldown: this.ability.cooldown },
+      gadget: { id: this.equipment.id, count: this.gadgetAllowed ? this.equipment.count : 0, inFlight: this.equipment.inFlight },
+      allowedSlots: this.allowedSlots,
+      scoreboard: this.keys.has('Tab') ? this.buildScoreboard() : undefined,
       health: Math.ceil(this.player.health),
       armor: Math.ceil(this.player.armor),
       dead: this.player.dead,
@@ -1639,9 +1937,13 @@ export class MatchEngine {
 
   private buildRadar(): MatchHud['radar'] {
     const blips: MatchHud['radar'] = []
+    const scanned = this.operator === 'echo' && this.ability.active > 0
+    const range = scanned ? 130 : this.operator === 'echo' ? 92 : 66
     for (const enemy of this.enemies.list) {
       if (!enemy.alive) continue
-      blips.push({ x: enemy.group.position.x, z: enemy.group.position.z, kind: 'enemy' })
+      const { x, z } = enemy.group.position
+      if (Math.hypot(x - this.camera.position.x, z - this.camera.position.z) > range) continue
+      blips.push({ x, z, kind: scanned ? 'scan' : 'enemy' })
     }
     for (const member of this.squad?.list ?? []) {
       blips.push({ x: member.group.position.x, z: member.group.position.z, kind: 'ally' })
@@ -1662,7 +1964,30 @@ export class MatchEngine {
     return blips
   }
 
+  private buildScoreboard(): NonNullable<MatchHud['scoreboard']> {
+    const players: NonNullable<MatchHud['scoreboard']> = [{
+      name: OPERATORS[this.operator].name, kills: this.stats.kills, deaths: this.stats.deaths, player: true,
+    }]
+    if (this.mode === 'free') {
+      for (const { name, kills, deaths } of this.freeRivals) players.push({ name, kills, deaths })
+    }
+    return players.sort((a, b) => b.kills - a.kills || a.deaths - b.deaths)
+  }
+
   private fillModeHud(hud: MatchHud) {
+    if (isArenaMode(this.mode)) {
+      const goal = ARENA_KILL_GOALS[this.mode]
+      hud.allyLabel = this.mode === 'training' ? '已击倒' : '你'
+      hud.enemyLabel = this.mode === 'free' ? '最佳对手' : '目标'
+      hud.allyScore = this.stats.kills
+      hud.enemyScore = this.mode === 'free' ? Math.max(...this.freeRivals.map((rival) => rival.kills)) : goal
+      hud.allyTarget = goal
+      hud.objectiveDetail = this.mode === 'arms'
+        ? `第 ${this.ladderIndex + 1} / ${ARMS_LADDER.length} 阶 · ${this.activeSpec.name} · ${this.stats.kills % 2} / 2`
+        : `${this.stats.kills} / ${goal} 次击倒`
+      hud.objectiveProgress = this.stats.kills / goal
+      return
+    }
     switch (this.mode) {
       case 'classic': {
         hud.allyLabel = '蓝方'
@@ -1688,11 +2013,15 @@ export class MatchEngine {
           plantProgress: this.bomb.plantProgress,
           defuseProgress: this.bomb.defuseProgress,
           inSite: this.bomb.inSite,
+          defender: this.bomb.defender,
         }
         hud.bomb = bombState
-        hud.objectiveTitle = `第 ${this.bomb.round} / ${BOMB_ROUNDS} 回合 · 爆破`
+        hud.objectiveTitle = `第 ${this.bomb.round} / ${BOMB_ROUNDS} 回合 · ${this.bomb.defender ? '回防拆弹' : '进攻安放'}`
         if (this.bomb.state === 'planted') {
-          hud.objectiveDetail = `${this.bomb.site} 点 C4 倒计时 ${Math.ceil(this.bomb.timer)} 秒`
+          hud.remaining = this.bomb.timer
+          hud.objectiveDetail = this.bomb.defender && this.bomb.inSite
+            ? '按住 E 拆除 C4'
+            : `${this.bomb.site} 点 C4 倒计时 ${Math.ceil(this.bomb.timer)} 秒`
           hud.objectiveProgress = 1 - this.bomb.timer / BOMB_TIMER
         } else if (this.bomb.plantProgress > 0) {
           hud.objectiveDetail = `正在安放 C4 · ${Math.round(this.bomb.plantProgress * 100)}%`

@@ -1,7 +1,8 @@
 import type { CfSlot, CfWeaponTag } from './world/cf'
+import type { GadgetId, OperatorId } from './operators'
 
-/** 五个可玩模式 */
 export type GameModeId = 'classic' | 'bomb' | 'bio' | 'challenge' | 'delta'
+  | 'free' | 'arms' | 'sniper' | 'melee' | 'training'
 
 export type MatchPhase = 'briefing' | 'combat' | 'intermission' | 'paused' | 'victory' | 'defeat'
 
@@ -42,6 +43,7 @@ export interface BombState {
   defuseProgress: number
   /** 玩家是否在爆破点范围内 */
   inSite: boolean
+  defender: boolean
 }
 
 export interface WaveState {
@@ -56,13 +58,18 @@ export interface WaveState {
 export interface RadarBlip {
   x: number
   z: number
-  kind: 'enemy' | 'ally' | 'objective' | 'bomb'
+  kind: 'enemy' | 'ally' | 'objective' | 'bomb' | 'scan'
 }
 
 export interface MatchHud {
   mode: GameModeId
   modeName: string
   phase: MatchPhase
+  operator: OperatorId
+  ability: { remaining: number; cooldown: number }
+  gadget: { id: GadgetId; count: number; inFlight: boolean }
+  scoreboard?: { name: string; kills: number; deaths: number; player?: boolean }[]
+  allowedSlots: readonly CfSlot[]
 
   health: number
   armor: number

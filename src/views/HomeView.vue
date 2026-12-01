@@ -4,6 +4,7 @@ import { useRouter } from 'vue-router'
 
 import ModeIcon from '@/components/ModeIcon.vue'
 import { GAME_MODES, MODE_ORDER } from '@/game/meta'
+import { GADGETS, OPERATORS } from '@/game/operators'
 import { modRegistryVersion } from '@/game/mods/version'
 import { CF_LOADOUT_SLOTS, cfWeaponRating, getCfWeapon, weaponsForSlot, type CfSlot } from '@/game/world/cf'
 import type { GameModeId, LoadoutChoice } from '@/game/types'
@@ -17,6 +18,8 @@ const activeSlot = ref<CfSlot>('primary')
 
 const meta = computed(() => GAME_MODES[mode.value])
 const modes = MODE_ORDER.map((id) => GAME_MODES[id])
+const operator = computed(() => OPERATORS[store.operator])
+const gadget = computed(() => GADGETS[store.gadget])
 
 /** 依赖注册表版本，创意工坊运行期新增的武器会自动出现在列表里 */
 const slotGroups = computed(() => {
@@ -91,7 +94,7 @@ function enterBattle() {
           创意工坊 · {{ workshopChip.mods > 0 ? `${workshopChip.mods} 个 Mod` : '未启用' }}
         </span>
         <span>校园实景 1.2 km²</span>
-        <span>5 种模式</span>
+        <span>{{ modes.length }} 种模式</span>
         <span>CF 枪械手感</span>
       </div>
     </header>
@@ -227,13 +230,40 @@ function enterBattle() {
           <input v-model.number="store.sensitivity" type="range" min="0.4" max="2.2" step="0.05" />
         </div>
 
+        <section class="operator-picker" aria-label="选择出战角色">
+          <div class="operator-picker__head">
+            <h3>出战角色</h3>
+            <span>{{ operator.role }}</span>
+          </div>
+          <div class="operator-picker__grid">
+            <button
+              v-for="(item, id) in OPERATORS"
+              :key="id"
+              type="button"
+              :aria-pressed="store.operator === id"
+              :style="{ '--operator-color': item.colors.light }"
+              @click="store.operator = id"
+            ><i></i>{{ item.name }}</button>
+          </div>
+          <p><strong>{{ operator.active }}</strong> {{ operator.description }}</p>
+          <p><strong>{{ operator.passive }}</strong> {{ operator.passiveDescription }}</p>
+        </section>
+
+        <label v-if="mode !== 'arms' && mode !== 'melee' && mode !== 'sniper'" class="gadget-picker">
+          <span>战术装备</span>
+          <select v-model="store.gadget">
+            <option v-for="(item, id) in GADGETS" :key="id" :value="id">{{ item.name }}</option>
+          </select>
+          <small>{{ gadget.description }}</small>
+        </label>
+
         <button class="deploy" type="button" @click="enterBattle">
           <span>进入战场</span>
           <em>{{ meta.name }} · DEPLOY</em>
         </button>
 
         <p class="brief__hint">
-          WASD 移动 · Shift 冲刺 · 左键射击 · 右键开镜 · R 换弹 · 1/2/3 切枪 · Esc 暂停
+          WASD 移动 · C 蹲伏 · 左键射击 · 右键开镜 · R 换弹 · F 技能 · 4 装备 · Tab 战绩 · Esc 暂停
         </p>
       </aside>
     </main>
@@ -241,6 +271,51 @@ function enterBattle() {
 </template>
 
 <style scoped>
+.operator-picker,
+.gadget-picker {
+  padding-top: 12px;
+  margin-top: 13px;
+  border-top: 1px solid #263644;
+}
+
+.operator-picker__head,
+.gadget-picker {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.operator-picker__head h3 { margin: 0; font-size: 13px; color: #dceaf3; }
+.operator-picker__head span { font-size: 11px; color: #8fa9bb; }
+
+.operator-picker__grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 5px;
+  margin: 9px 0;
+}
+
+.operator-picker__grid button,
+.gadget-picker select {
+  min-width: 0;
+  padding: 7px 3px;
+  background: #111e2a;
+  color: #dceaf3;
+  border: 1px solid #314959;
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.operator-picker__grid button[aria-pressed='true'] { border-color: var(--operator-color); background: #1e3240; }
+.operator-picker__grid i { display: inline-block; margin-right: 4px; width: 5px; height: 5px; background: var(--operator-color); border-radius: 50%; }
+.operator-picker p { margin: 4px 0 0; color: #aac1ce; font-size: 11px; line-height: 1.55; }
+.operator-picker strong { color: #e4f2f7; margin-right: 4px; }
+.gadget-picker { flex-wrap: wrap; color: #dbeaf1; font-size: 12px; }
+.gadget-picker select { padding: 5px 8px; }
+.gadget-picker small { flex: 1 0 100%; color: #aac1ce; line-height: 1.45; }
+
 .lobby {
   position: relative;
   min-height: 100vh;

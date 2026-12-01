@@ -14,7 +14,8 @@ import { CinematicPost, type PostQuality } from './cinematic/post'
 import { ZhixinBuildingScene, type RoomData, type CourseSchedule } from './zhixinBuilding'
 import { MatchEngine, type MatchCallbacks } from '../../match'
 import type { CfLoadout } from '../cf'
-import type { GameModeId } from '../../types'
+import type { GameModeId, MatchPhase } from '../../types'
+import type { GadgetId, OperatorId } from '../../operators'
 
 export type { CampusMode }
 export interface BuildingInfo extends BuildingData {}
@@ -62,6 +63,7 @@ export interface CampusCallbacks {
 
 export interface CampusAppOptions {
   campus?: CampusId
+  initialTime?: number
 }
 
 export interface CampusRenderQuality {
@@ -83,8 +85,8 @@ export function resolveCampusQuality(
     : 1024
 
   return {
-    pixelRatio: Math.min(normalizedPixelRatio, compact ? 1.25 : 2),
-    shadowMapSize: Math.min(compact ? 2048 : 4096, textureLimit),
+    pixelRatio: Math.min(normalizedPixelRatio, compact ? 1.25 : 1.5),
+    shadowMapSize: Math.min(compact ? 1024 : 2048, textureLimit),
   }
 }
 
@@ -102,27 +104,27 @@ const lerpColor = (out: THREE.Color, a: string, b: string, t: number) =>
  */
 const PALETTE = {
   sunDay: new THREE.Color('#fff3e0'),
-  sunDusk: new THREE.Color('#ff8f42'),
+  sunDusk: new THREE.Color('#ffbd88'),
   sunNight: new THREE.Color('#9fb6e0'),
   zenDay: new THREE.Color('#2c6cb8'),
-  zenDusk: new THREE.Color('#26375f'),
-  zenNight: new THREE.Color('#060c1a'),
+  zenDusk: new THREE.Color('#243862'),
+  zenNight: new THREE.Color('#081326'),
   horDay: new THREE.Color('#e6f0f8'),
-  horDusk: new THREE.Color('#ff7326'),
-  horNight: new THREE.Color('#0a1424'),
+  horDusk: new THREE.Color('#ff9d72'),
+  horNight: new THREE.Color('#233954'),
   horAwayDay: new THREE.Color('#b9d3e6'),
-  horAwayDusk: new THREE.Color('#6e7180'),
-  horAwayNight: new THREE.Color('#091120'),
+  horAwayDusk: new THREE.Color('#929ab5'),
+  horAwayNight: new THREE.Color('#18283e'),
   groundDay: new THREE.Color('#3d3b32'),
   groundDusk: new THREE.Color('#241d1a'),
   groundNight: new THREE.Color('#080a0f'),
   cloudDarkDay: new THREE.Color('#8fa2b8'),
-  cloudDarkDusk: new THREE.Color('#3a3f50'),
-  cloudDarkNight: new THREE.Color('#0b1220'),
+  cloudDarkDusk: new THREE.Color('#646988'),
+  cloudDarkNight: new THREE.Color('#15243e'),
   cloudLitDay: new THREE.Color('#fff1dc'),
-  cloudLitDusk: new THREE.Color('#ffa25c'),
-  cloudLitNight: new THREE.Color('#1a2130'),
-  hemiDusk: new THREE.Color('#9a6240'),
+  cloudLitDusk: new THREE.Color('#ffbe91'),
+  cloudLitNight: new THREE.Color('#243650'),
+  hemiDusk: new THREE.Color('#a3abc8'),
   waterDeepNight: new THREE.Color('#04121c'),
   waterShallowNight: new THREE.Color('#0a2630'),
 }
@@ -145,6 +147,10 @@ export class CampusApp {
   private waterBases: { deep: THREE.Color; shallow: THREE.Color }[] = []
   private updates: ((t: number) => void)[]
   private lampLights: { light: THREE.PointLight; bulb: THREE.Mesh }[]
+  private lampPositions: { light: THREE.PointLight; position: THREE.Vector3; distance: number }[]
+  private lampFocus = new THREE.Vector3(Infinity, 0, 0)
+  private shadowFocus = new THREE.Vector3(Infinity, 0, 0)
+  private shadowFrame = 0
   private windowMats: THREE.MeshStandardMaterial[] = []
 
   private timeOfDay = 17.4
@@ -166,6 +172,10 @@ export class CampusApp {
   private renderScale = 1
   private frameMs = 16
   private scaleCooldown = 0
+  private slowTime = 0
+  private fastTime = 0
+  private needsRedraw = true
+  private lastRenderedPhase: MatchPhase | undefined
   /** 供后期使用的大气 / 曝光参数，由 applyTime 维护 */
   private grade = {
     fogColor: new THREE.Color('#9fb4c6'),
@@ -207,6 +217,7 @@ export class CampusApp {
     this.callbacks = callbacks
     this.campus = options.campus ?? 'qdhh'
     this.layout = CAMPUS_LAYOUTS[this.campus]
+    this.timeOfDay = options.initialTime ?? this.timeOfDay
 
     // ---- 渲染器 ----
     // 抗锯齿交给后期 FXAA：整个场景先渲染进 HDR 目标，MSAA 在这里用不上
@@ -221,9 +232,10 @@ export class CampusApp {
       window.devicePixelRatio,
       this.renderer.capabilities.maxTextureSize,
     )
-    this.renderer.setPixelRatio(quality.pixelRatio)
-    this.renderer.setSize(container.clientWidth, container.clientHeight)
     this.basePixelRatio = quality.pixelRatio
+    this.renderScale = Math.min(1, 1.25 / this.basePixelRatio)
+    this.renderer.setPixelRatio(this.basePixelRatio * this.renderScale)
+    this.renderer.setSize(container.clientWidth, container.clientHeight)
     this.renderer.shadowMap.enabled = true
     // 半径 > 1 的 PCF 采样，配合后期 SSAO 出具"接触阴影"的感觉
     this.renderer.shadowMap.type = THREE.PCFShadowMap
@@ -243,12 +255,11 @@ export class CampusApp {
     this.camera.lookAt(...this.layout.camera.target)
 
     // ---- 后期质量档位 ----
-    const compact = container.clientWidth <= 820
-    this.postQuality = compact ? 'medium' : 'ultra'
+    this.postQuality = 'medium'
     this.post = new CinematicPost(this.renderer, this.camera, this.postQuality)
     this.post.setSize(
-      container.clientWidth * quality.pixelRatio,
-      container.clientHeight * quality.pixelRatio,
+      this.renderer.domElement.width,
+      this.renderer.domElement.height,
     )
 
     // 雾由后期按深度解析计算（three 的均匀雾做不出逆光地平线那层暖光）
@@ -258,6 +269,8 @@ export class CampusApp {
     this.sky = createSky(this.scene)
     this.environment = createSkyEnvironment()
     this.sky.sunLight.shadow.mapSize.set(quality.shadowMapSize, quality.shadowMapSize)
+    this.sky.sunLight.shadow.autoUpdate = false
+    this.sky.sunLight.shadow.needsUpdate = true
     this.sky.sunLight.shadow.camera.top = 185
     this.sky.sunLight.shadow.camera.bottom = -185
     this.sky.sunLight.shadow.camera.left = -185
@@ -275,6 +288,11 @@ export class CampusApp {
     }))
     this.updates = layout.updates
     this.lampLights = layout.lampLights
+    this.lampPositions = this.lampLights.map(({ light }) => ({
+      light,
+      position: light.getWorldPosition(new THREE.Vector3()),
+      distance: 0,
+    }))
     this.windowMats = collectWindowMaterials(layout.buildingsGroup)
 
     // ---- 控制器与碰撞 ----
@@ -336,7 +354,9 @@ export class CampusApp {
 
   setTimeOfDay(h: number) {
     this.timeOfDay = ((h % 24) + 24) % 24
-    this.applyTime(this.timeOfDay)
+    this.applyTime(this.timeOfDay, 0, true)
+    this.sky.sunLight.shadow.needsUpdate = true
+    this.needsRedraw = true
   }
 
   getTimeOfDay() {
@@ -347,7 +367,7 @@ export class CampusApp {
     this.autoTime = v
   }
 
-  private applyTime(t: number, dt = 0.016) {
+  private applyTime(t: number, dt = 0.016, force = false) {
     const theta = ((t - 6) / 12) * Math.PI
     const e = Math.sin(theta) // 太阳高度 [-1, 1]
     // 太阳沿校园主轴线（-Z）东升西落：黄昏时正好挂在主路尽头，
@@ -363,14 +383,14 @@ export class CampusApp {
     const lampF = THREE.MathUtils.clamp(nightF + duskGlow * 0.8, 0, 1)
 
     // 太阳 / 月亮方向光
-    this.sky.sunLight.intensity = dayF * 2.9 + duskGlow * 1.55
-    lerpColor(this.sky.sunLight.color, '#fff3e0', '#ff8f42', duskGlow)
-    this.sky.moonLight.intensity = nightF * 0.62
+    this.sky.sunLight.intensity = (dayF * 2.8 + duskGlow * 1.10) * smoothstep(-0.065, 0.025, e)
+    this.sky.sunLight.color.copy(PALETTE.sunDay).lerp(PALETTE.sunDusk, duskGlow)
+    this.sky.moonLight.intensity = nightF * 0.68
     lerpColor(this.sky.moonLight.color, '#9fb6e0', '#8fa8d8', dayF)
 
     // 半球环境光（补一点，避免背光面死黑；IBL 会再补一层）
-    this.sky.hemiLight.intensity = 0.30 + dayF * 0.20 + duskGlow * 0.16
-    lerpColor(this.sky.hemiLight.color, '#16202f', '#9dc0ea', dayF)
+    this.sky.hemiLight.intensity = 0.34 + dayF * 0.20 + duskGlow * 0.17 + nightF * 0.13
+    lerpColor(this.sky.hemiLight.color, '#283a55', '#a8c6eb', dayF)
     this.sky.hemiLight.color.lerp(PALETTE.hemiDusk, duskGlow * 0.4)
     lerpColor(this.sky.hemiLight.groundColor, '#0a0d12', '#4a4030', dayF)
 
@@ -393,7 +413,7 @@ export class CampusApp {
     u.uHor.value
       .copy(PALETTE.horNight)
       .lerp(PALETTE.horDusk, THREE.MathUtils.clamp(duskGlow * 0.9 + dayF * 0.15, 0, 1))
-      .lerp(PALETTE.horDay, dayF * 0.7)
+      .lerp(PALETTE.horDay, dayF * dayF * 0.88)
     u.uGround.value
       .copy(PALETTE.groundNight)
       .lerp(PALETTE.groundDusk, Math.max(duskGlow * 0.7, dayF * 0.5))
@@ -407,8 +427,8 @@ export class CampusApp {
       .lerp(PALETTE.cloudLitDusk, Math.max(duskGlow, dayF * 0.5))
       .lerp(PALETTE.cloudLitDay, dayF * 0.8)
     u.uNight.value = nightF
-    u.uSunDisk.value = e > -0.035 ? 1 : 0
-    u.uCloud.value = 0.52 + duskGlow * 0.08
+    u.uSunDisk.value = smoothstep(-0.05, 0.012, e)
+    u.uCloud.value = 0.48 + duskGlow * 0.06 - nightF * 0.08
     u.uHaze.value = 0.32 + duskGlow * 0.45 + dayF * 0.12
 
     // ---- 后期：大气 / 曝光 / 光效 ----
@@ -417,12 +437,12 @@ export class CampusApp {
       .copy(u.uHorAway.value)
       .lerp(u.uZen.value, 0.22)
       .multiplyScalar(0.95)
-    this.grade.fogSun.copy(u.uHor.value).multiplyScalar(1.55).lerp(u.uSunCol.value, 0.3)
-    this.grade.fogDensity = 0.00070 + duskGlow * 0.00150 + nightF * 0.0004
-    this.grade.fogHeight = 65 + dayF * 25
-    this.grade.exposure = 0.98 + nightF * 0.62 + duskGlow * 0.22
-    this.grade.bloom = 0.40 + duskGlow * 0.26 + nightF * 0.12
-    this.grade.shafts = 0.14 + duskGlow * 0.55 + nightF * 0.08
+    this.grade.fogSun.copy(u.uHor.value).lerp(u.uSunCol.value, 0.20).multiplyScalar(1 + duskGlow * 0.34)
+    this.grade.fogDensity = 0.00055 + duskGlow * 0.00130 + nightF * 0.00054
+    this.grade.fogHeight = 54 + dayF * 29
+    this.grade.exposure = 0.98 + nightF * 0.54 + duskGlow * 0.15
+    this.grade.bloom = 0.53 + duskGlow * 0.30 + nightF * 0.20
+    this.grade.shafts = 0.12 + duskGlow * 0.32
     this.grade.night = nightF
     this.grade.dusk = duskGlow
 
@@ -430,10 +450,12 @@ export class CampusApp {
     const envTex = this.environment.update(this.renderer, this.sky, {
       night: nightF,
       dusk: duskGlow,
+      sunDir,
       dt,
+      force,
     })
     if (envTex && this.scene.environment !== envTex) this.scene.environment = envTex
-    this.scene.environmentIntensity = (this.materialDetail ? 1 : 0.5) * (0.55 + 0.30 * dayF + 1.85 * duskGlow)
+    this.scene.environmentIntensity = (this.materialDetail ? 1 : 0.5) * (0.55 + 0.31 * dayF + 0.82 * duskGlow + 0.14 * nightF)
 
     // ---- 星空 / 云 ----
     // 路灯与建筑窗户
@@ -489,6 +511,7 @@ export class CampusApp {
   /** 关掉电影级后期（极低端设备或排查问题用），退回直接渲染 */
   setCinematic(v: boolean) {
     this.cinematic = v
+    this.needsRedraw = true
   }
 
   private get orbitControls() {
@@ -805,7 +828,7 @@ export class CampusApp {
     mode: GameModeId,
     callbacks: MatchCallbacks,
     loadout?: Partial<CfLoadout> | null,
-    config?: { autoStart?: boolean },
+    config?: { autoStart?: boolean; operator?: OperatorId; gadget?: GadgetId },
   ): MatchEngine {
     if (this.match) return this.match
     if (this.insideBuilding) this.exitZhixinBuilding()
@@ -821,7 +844,9 @@ export class CampusApp {
     this.minimapBeforeDefense = this.minimapVisible
     this.minimapVisible = false
     this.controls.fps.speedScale = 0.42
+    this.controls.fps.canCrouch = true
 
+    this.needsRedraw = true
     this.match = new MatchEngine({
       mode,
       renderer: this.renderer,
@@ -830,6 +855,7 @@ export class CampusApp {
       colliders: this.colliders,
       bounds: this.layout.bounds,
       isGrounded: () => this.controls.fps.grounded,
+      isCrouched: () => this.controls.fps.crouched,
       playerSpeed: () => this.controls.fps.horizontalSpeed,
       getYaw: () => this.controls.fps.yaw,
       applyRecoil: (pitchDelta: number, yawDelta: number) => {
@@ -849,6 +875,8 @@ export class CampusApp {
         this.controls.fps.pitch = 0
       },
       loadout,
+      operator: config?.operator,
+      gadget: config?.gadget,
       ...callbacks,
     })
     // 先解除指针锁定，让模式简报 / 配枪面板可以点击；开始后由战斗层重新请求锁定
@@ -874,6 +902,7 @@ export class CampusApp {
     this.prevOnLockLost = null
     this.minimapVisible = this.minimapBeforeDefense
     this.controls.fps.speedScale = 1
+    this.controls.fps.canCrouch = false
     this.controls.setMode('orbit', this.camera)
   }
 
@@ -897,11 +926,40 @@ export class CampusApp {
 
   /* ------------------------- 渲染循环 ------------------------- */
 
+  private updateNearbyLamps(position: THREE.Vector3) {
+    if (this.lampPositions.length <= 4 || this.lampFocus.distanceToSquared(position) < 36) return
+    this.lampFocus.copy(position)
+    // 固定启用四盏点光源，灯泡自发光仍由昼夜系统独立控制。
+    for (const lamp of this.lampPositions) lamp.distance = lamp.position.distanceToSquared(position)
+    this.lampPositions.sort((a, b) => a.distance - b.distance)
+    this.lampPositions.forEach(({ light }, index) => { light.visible = index < 4 })
+  }
+
+  private updateSunShadow(position: THREE.Vector3) {
+    const sun = this.sky.sunLight
+    const anchor = this.shadowFocus
+    if (Math.abs(position.x - anchor.x) > 8 || Math.abs(position.z - anchor.z) > 8) {
+      anchor.set(position.x, 0, position.z)
+      sun.shadow.needsUpdate = true
+    }
+    sun.position.copy(anchor).addScaledVector(this.sunDir, 320)
+    sun.target.position.copy(anchor)
+    sun.target.updateMatrixWorld()
+    const interval = this.postQuality === 'low' ? 3 : 2
+    if (sun.intensity > 0.01 && this.shadowFrame++ % interval === 0) sun.shadow.needsUpdate = true
+  }
+
   private tick = () => {
     if (this.disposed) return
     this.timer.update()
-    const dt = Math.min(this.timer.getDelta(), 0.1)
+    const frameDelta = this.timer.getDelta()
+    const dt = Math.min(frameDelta, 0.1)
     const t = this.timer.getElapsed()
+    const phase = this.match?.currentPhase
+    const idle = phase === 'briefing' || phase === 'paused' || phase === 'victory' || phase === 'defeat'
+    if (idle && !this.needsRedraw && phase === this.lastRenderedPhase) return
+    this.lastRenderedPhase = phase
+    this.needsRedraw = false
 
     if (this.autoTime) {
       // 八分钟一整天：比原来慢 4 倍，避免对局中光线变化太快
@@ -915,20 +973,19 @@ export class CampusApp {
     }
     this.sky.update(dt, this.camera)
 
-    // 方向光跟着玩家走：260m 的阴影框在 2K/4K 贴图上依然保持足够精度
-    const px = this.camera.position
-    this.sky.sunLight.position.copy(px).addScaledVector(this.sunDir, 320)
-    this.sky.sunLight.target.position.copy(px)
-    this.sky.sunLight.target.updateMatrixWorld()
-    this.sky.moonLight.position.copy(px).addScaledVector(this.moonDir, 320)
-    this.sky.moonLight.target.position.copy(px)
-    this.sky.moonLight.target.updateMatrixWorld()
     for (const water of this.waters) water.material.uniforms.uTime!.value = t
     for (const update of this.updates) update(t)
     this.controls.update(this.camera, dt)
 
     // 守卫战（CF 挑战模式）
     if (this.match) this.match.update(dt)
+
+    const px = this.camera.position
+    this.updateSunShadow(px)
+    this.updateNearbyLamps(px)
+    this.sky.moonLight.position.copy(px).addScaledVector(this.moonDir, 320)
+    this.sky.moonLight.target.position.copy(px)
+    this.sky.moonLight.target.updateMatrixWorld()
 
     // 知新楼内部更新
     if (this.zhixinScene && this.insideBuilding) {
@@ -952,7 +1009,7 @@ export class CampusApp {
     }
 
     // ---- 渲染：HDR 场景 → SSAO / 光束 / 泛光 → AgX 合成 → FXAA ----
-    this.updateRenderScale(dt)
+    if (!idle) this.updateRenderScale(frameDelta)
     if (!this.cinematic) {
       this.renderer.setViewport(0, 0, this.container.clientWidth, this.container.clientHeight)
       this.renderer.toneMapping = THREE.ACESFilmicToneMapping
@@ -965,23 +1022,23 @@ export class CampusApp {
       this.renderer.outputColorSpace = THREE.LinearSRGBColorSpace
     } else {
       this.post.render(this.scene, this.camera, {
-      time: t,
-      dt,
-      sunDir: this.sunDir,
-      sunColor: this.sky.uniforms.uSunCol.value,
-      sunOn: this.sky.uniforms.uSunDisk.value,
-      fogColor: this.grade.fogColor,
-      fogSun: this.grade.fogSun,
-      fogDensity: this.grade.fogDensity,
-      fogHeight: this.grade.fogHeight,
-      exposure: this.grade.exposure,
-      bloom: this.grade.bloom,
-      shafts: this.grade.shafts,
-      vignette: 0.30,
-      grain: 0.020,
-      saturation: 1.04,
-      fade: 0,
-      night: this.grade.night,
+        time: t,
+        sunDir: this.sunDir,
+        sunColor: this.sky.uniforms.uSunCol.value,
+        sunOn: this.sky.uniforms.uSunDisk.value,
+        fogColor: this.grade.fogColor,
+        fogSun: this.grade.fogSun,
+        fogDensity: this.grade.fogDensity,
+        fogHeight: this.grade.fogHeight,
+        exposure: this.grade.exposure,
+        bloom: this.grade.bloom,
+        shafts: this.grade.shafts,
+        vignette: 0.105 + this.grade.night * 0.035,
+        grain: 0.007,
+        saturation: 1.08 + this.grade.dusk * 0.045,
+        fade: 0,
+        night: this.grade.night,
+        dusk: this.grade.dusk,
       }, this.match ? this.match.overlay : null)
     }
 
@@ -1009,8 +1066,6 @@ export class CampusApp {
       this.sky.group.visible = skyVisible
     }
 
-    // 第一人称枪模已经在前面的 HDR 阶段画进场景，这里不再单独叠加
-
     // FPS 统计
     this.frameCount++
     this.fpsTimer += dt
@@ -1030,6 +1085,7 @@ export class CampusApp {
     const w = this.container.clientWidth
     const h = this.container.clientHeight
     if (w === 0 || h === 0) return
+    this.needsRedraw = true
     this.camera.aspect = w / h
     this.camera.updateProjectionMatrix()
     this.renderer.setPixelRatio(this.basePixelRatio * this.renderScale)
@@ -1038,24 +1094,45 @@ export class CampusApp {
     this.post.setSize(w * pr, h * pr)
   }
 
-  /**
-   * 自适应分辨率：后期链比原来贵不少，帧率掉下来时先降内部分辨率，
-   * 而不是让玩家看幻灯片。抬升留了更长的冷却，避免来回抖。
-   */
+  /** 持续慢帧才降低画质，恢复画质需要更长的稳定期。 */
   private updateRenderScale(dt: number) {
-    this.frameMs = this.frameMs * 0.92 + Math.min(dt, 0.2) * 1000 * 0.08
-    if (this.disposed || !this.post) return
+    if (dt <= 0 || document.hidden) return
+    dt = Math.min(dt, 0.1)
+    this.frameMs = THREE.MathUtils.lerp(this.frameMs, dt * 1000, 0.12)
+    this.slowTime = this.frameMs > 23 ? this.slowTime + dt : 0
+    this.fastTime = this.frameMs < 17.5 ? this.fastTime + dt : 0
     this.scaleCooldown -= dt
     if (this.scaleCooldown > 0) return
 
-    const cap = Math.min(1, this.post.renderScaleCap / Math.max(0.001, this.basePixelRatio))
-    if (this.frameMs > 26 && this.renderScale > 0.62) {
-      this.renderScale = Math.max(0.62, this.renderScale - 0.09)
-      this.scaleCooldown = 1.6
-      this.resize()
-    } else if (this.frameMs < 13.5 && this.renderScale < cap) {
-      this.renderScale = Math.min(cap, this.renderScale + 0.05)
-      this.scaleCooldown = 4.0
+    const cap = Math.min(1, this.post.renderScaleCap / this.basePixelRatio)
+    if (this.slowTime >= 0.35) {
+      if (this.postQuality === 'high') this.setPostQuality('medium')
+      else if (this.renderScale <= 0.75 && this.postQuality === 'medium') this.setPostQuality('low')
+      else if (this.renderScale > 0.56) {
+        this.renderScale = Math.max(0.56, this.renderScale - 0.12)
+        this.resize()
+      }
+      this.slowTime = 0
+      this.scaleCooldown = 0.7
+    } else if (this.fastTime >= 7) {
+      if (this.renderScale < cap) {
+        this.renderScale = Math.min(cap, this.renderScale + 0.12)
+        this.resize()
+      } else if (this.postQuality === 'low') this.setPostQuality('medium')
+      else if (this.postQuality === 'medium' && this.frameMs < 13 && this.container.clientWidth > 820) {
+        this.setPostQuality('high')
+      }
+      this.fastTime = 0
+      this.scaleCooldown = 3
+    }
+  }
+
+  private setPostQuality(quality: PostQuality) {
+    this.postQuality = quality
+    this.post.setQuality(quality)
+    const cap = Math.min(1, this.post.renderScaleCap / this.basePixelRatio)
+    if (this.renderScale > cap) {
+      this.renderScale = cap
       this.resize()
     }
   }

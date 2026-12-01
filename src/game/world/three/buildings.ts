@@ -43,6 +43,22 @@ export interface BuildingOptions {
 
 const box = (w: number, h: number, d: number) => new THREE.BoxGeometry(w, h, d)
 
+/** 保留各面的 UV，把使用同一材质的面放入同一个绘制分组。 */
+function groupFacadeFaces(geometry: THREE.BoxGeometry) {
+  const index = geometry.getIndex()!
+  const faces = geometry.groups.slice()
+  geometry.clearGroups()
+  const order = [0, 1, 4, 5, 2, 3]
+  const indices = order.flatMap((side) => {
+    const { start, count } = faces[side]!
+    return Array.from({ length: count }, (_, i) => index.getX(start + i))
+  })
+  const wallCount = order.slice(0, 4).reduce((count, side) => count + faces[side]!.count, 0)
+  geometry.setIndex(indices)
+  geometry.addGroup(0, wallCount, 0)
+  geometry.addGroup(wallCount, indices.length - wallCount, 1)
+}
+
 /**
  * 一栋带窗户贴图的楼体。
  *
@@ -99,7 +115,8 @@ export function makeWindowedBox(
     (pattern % 2) * 0.5,
     (Math.floor(pattern / 2) % 2) * 0.5,
   )
-  const body = new THREE.Mesh(bodyGeo, [facade, facade, roof, roof, facade, facade])
+  groupFacadeFaces(bodyGeo)
+  const body = new THREE.Mesh(bodyGeo, [facade, roof])
   body.position.y = podiumH + bodyH / 2
   body.castShadow = true
   body.receiveShadow = true
@@ -119,7 +136,8 @@ export function makeWindowedBox(
       [pw / 6, 1],
       [pw / 6, 1],
     ])
-    const base = new THREE.Mesh(podiumGeo, [store, store, stone, stone, store, store])
+    groupFacadeFaces(podiumGeo)
+    const base = new THREE.Mesh(podiumGeo, [store, stone])
     base.position.y = podiumH / 2
     base.castShadow = true
     base.receiveShadow = true

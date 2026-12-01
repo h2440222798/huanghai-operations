@@ -2,6 +2,8 @@ import { defineStore } from 'pinia'
 import { ref, watch } from 'vue'
 
 import type { GameModeId, LoadoutChoice } from '@/game/types'
+import { resolveGameMode } from '@/game/meta'
+import { resolveGadget, resolveOperator, type GadgetId, type OperatorId } from '@/game/operators'
 
 const STORAGE_KEY = 'huanghai-battlefield/v1'
 
@@ -9,6 +11,8 @@ interface Persisted {
   loadout: LoadoutChoice
   lastMode: GameModeId
   sensitivity: number
+  operator: OperatorId
+  gadget: GadgetId
 }
 
 function readStorage(): Partial<Persisted> {
@@ -27,16 +31,20 @@ export const useGameStore = defineStore('game', () => {
   const loadout = ref<LoadoutChoice>(
     saved.loadout ?? { primary: 'ak47', secondary: 'deagle', melee: 'kukri' },
   )
-  const lastMode = ref<GameModeId>(saved.lastMode ?? 'classic')
+  const lastMode = ref<GameModeId>(resolveGameMode(saved.lastMode))
   const sensitivity = ref(saved.sensitivity ?? 1)
+  const operator = ref(resolveOperator(saved.operator))
+  const gadget = ref(resolveGadget(saved.gadget))
 
   watch(
-    [loadout, lastMode, sensitivity],
+    [loadout, lastMode, sensitivity, operator, gadget],
     () => {
       const payload: Persisted = {
         loadout: loadout.value,
         lastMode: lastMode.value,
         sensitivity: sensitivity.value,
+        operator: operator.value,
+        gadget: gadget.value,
       }
       try {
         localStorage.setItem(STORAGE_KEY, JSON.stringify(payload))
@@ -51,5 +59,5 @@ export const useGameStore = defineStore('game', () => {
     loadout.value = { ...loadout.value, [slot]: id }
   }
 
-  return { loadout, lastMode, sensitivity, setWeapon }
+  return { loadout, lastMode, sensitivity, operator, gadget, setWeapon }
 })
