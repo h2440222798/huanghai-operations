@@ -64,6 +64,7 @@ export interface CampusCallbacks {
 export interface CampusAppOptions {
   campus?: CampusId
   initialTime?: number
+  cinematic?: boolean
 }
 
 export interface CampusRenderQuality {
@@ -162,11 +163,10 @@ export class CampusApp {
   private selectionRing: THREE.Mesh
   private environment: SkyEnvironment
   private materialDetail = true
-  private cinematic = true
 
   /** 电影级后期（HDR + SSAO + 光束 + 泛光 + AgX） */
-  private post: CinematicPost
-  private postQuality: PostQuality
+  private post: CinematicPost | null = null
+  private postQuality: PostQuality = 'medium'
   private basePixelRatio = 1
   /** 自适应分辨率：帧率掉下来时按比例降内部分辨率 */
   private renderScale = 1
@@ -233,15 +233,8 @@ export class CampusApp {
       this.renderer.capabilities.maxTextureSize,
     )
     this.basePixelRatio = quality.pixelRatio
-    this.renderScale = Math.min(1, 1.25 / this.basePixelRatio)
-    this.renderer.setPixelRatio(this.basePixelRatio * this.renderScale)
-    this.renderer.setSize(container.clientWidth, container.clientHeight)
-    this.renderer.shadowMap.enabled = true
     // 半径 > 1 的 PCF 采样，配合后期 SSAO 出具"接触阴影"的感觉
     this.renderer.shadowMap.type = THREE.PCFShadowMap
-    // 色调映射在后期合成里手动做（AgX + ACES 混合），这里必须关掉
-    this.renderer.toneMapping = THREE.NoToneMapping
-    this.renderer.outputColorSpace = THREE.LinearSRGBColorSpace
     container.appendChild(this.renderer.domElement)
 
     // ---- 相机 ----
@@ -255,12 +248,7 @@ export class CampusApp {
     this.camera.lookAt(...this.layout.camera.target)
 
     // ---- 后期质量档位 ----
-    this.postQuality = 'medium'
-    this.post = new CinematicPost(this.renderer, this.camera, this.postQuality)
-    this.post.setSize(
-      this.renderer.domElement.width,
-      this.renderer.domElement.height,
-    )
+    this.setCinematic(options.cinematic ?? true)
 
     // 雾由后期按深度解析计算（three 的均匀雾做不出逆光地平线那层暖光）
     this.scene.fog = null
@@ -510,8 +498,18 @@ export class CampusApp {
 
   /** 关掉电影级后期（极低端设备或排查问题用），退回直接渲染 */
   setCinematic(v: boolean) {
-    this.cinematic = v
-    this.needsRedraw = true
+    if (v) {
+      this.post ??= new CinematicPost(this.renderer, this.camera, this.postQuality)
+    } else {
+      this.post?.dispose()
+      this.post = null
+    }
+    this.renderer.shadowMap.enabled = v
+    this.renderer.toneMapping = v ? THREE.NoToneMapping : THREE.ACESFilmicToneMapping
+    this.renderer.toneMappingExposure = v ? 1 : 0.95
+    this.renderer.outputColorSpace = v ? THREE.LinearSRGBColorSpace : THREE.SRGBColorSpace
+    this.renderScale = v ? Math.min(1, 1.25 / this.basePixelRatio) : 1
+    this.resize()
   }
 
   private get orbitControls() {
@@ -981,6 +979,7 @@ export class CampusApp {
     if (this.match) this.match.update(dt)
 
     const px = this.camera.position
+    // 两档均需更新太阳方向；只有电影画质需要绘制阴影图。
     this.updateSunShadow(px)
     this.updateNearbyLamps(px)
     this.sky.moonLight.position.copy(px).addScaledVector(this.moonDir, 320)
@@ -1010,16 +1009,9 @@ export class CampusApp {
 
     // ---- 渲染：HDR 场景 → SSAO / 光束 / 泛光 → AgX 合成 → FXAA ----
     if (!idle) this.updateRenderScale(frameDelta)
-    if (!this.cinematic) {
-      this.renderer.setViewport(0, 0, this.container.clientWidth, this.container.clientHeight)
-      this.renderer.toneMapping = THREE.ACESFilmicToneMapping
-      this.renderer.toneMappingExposure = 0.95
-      this.renderer.outputColorSpace = THREE.SRGBColorSpace
-      this.renderer.setScissorTest(false)
+    if (!this.post) {
       this.renderer.render(this.scene, this.camera)
-      if (this.match) this.match.renderOverlay()
-      this.renderer.toneMapping = THREE.NoToneMapping
-      this.renderer.outputColorSpace = THREE.LinearSRGBColorSpace
+      this.match?.renderOverlay()
     } else {
       this.post.render(this.scene, this.camera, {
         time: t,
@@ -1049,6 +1041,7 @@ export class CampusApp {
       const vh = 169
       const prevTone = this.renderer.toneMapping
       const prevSpace = this.renderer.outputColorSpace
+      const prevExposure = this.renderer.toneMappingExposure
       const skyVisible = this.sky.group.visible
       this.sky.group.visible = false
       this.renderer.toneMapping = THREE.ACESFilmicToneMapping
@@ -1063,12 +1056,13 @@ export class CampusApp {
       this.renderer.setViewport(0, 0, w, this.container.clientHeight)
       this.renderer.toneMapping = prevTone
       this.renderer.outputColorSpace = prevSpace
+      this.renderer.toneMappingExposure = prevExposure
       this.sky.group.visible = skyVisible
     }
 
     // FPS 统计
     this.frameCount++
-    this.fpsTimer += dt
+    this.fpsTimer += frameDelta
     if (this.fpsTimer >= 0.5) {
       const fpsNow = Math.round(this.frameCount / this.fpsTimer)
       this.callbacks.onFps?.(fpsNow, {
@@ -1088,10 +1082,11 @@ export class CampusApp {
     this.needsRedraw = true
     this.camera.aspect = w / h
     this.camera.updateProjectionMatrix()
-    this.renderer.setPixelRatio(this.basePixelRatio * this.renderScale)
-    this.renderer.setSize(w, h)
-    const pr = this.renderer.getPixelRatio()
-    this.post.setSize(w * pr, h * pr)
+    // 流畅档只缩放 3D 画布，HUD 和准星仍按屏幕分辨率绘制。
+    const ratio = this.post ? this.basePixelRatio
+      : Math.min(this.basePixelRatio, 1, Math.sqrt((1600 * 900) / (w * h)))
+    this.renderer.setDrawingBufferSize(w, h, ratio * this.renderScale)
+    this.post?.setSize(this.renderer.domElement.width, this.renderer.domElement.height)
   }
 
   /** 持续慢帧才降低画质，恢复画质需要更长的稳定期。 */
@@ -1104,10 +1099,10 @@ export class CampusApp {
     this.scaleCooldown -= dt
     if (this.scaleCooldown > 0) return
 
-    const cap = Math.min(1, this.post.renderScaleCap / this.basePixelRatio)
+    const cap = this.post ? Math.min(1, this.post.renderScaleCap / this.basePixelRatio) : 1
     if (this.slowTime >= 0.35) {
-      if (this.postQuality === 'high') this.setPostQuality('medium')
-      else if (this.renderScale <= 0.75 && this.postQuality === 'medium') this.setPostQuality('low')
+      if (this.post && this.postQuality === 'high') this.setPostQuality('medium')
+      else if (this.post && this.renderScale <= 0.75 && this.postQuality === 'medium') this.setPostQuality('low')
       else if (this.renderScale > 0.56) {
         this.renderScale = Math.max(0.56, this.renderScale - 0.12)
         this.resize()
@@ -1118,8 +1113,8 @@ export class CampusApp {
       if (this.renderScale < cap) {
         this.renderScale = Math.min(cap, this.renderScale + 0.12)
         this.resize()
-      } else if (this.postQuality === 'low') this.setPostQuality('medium')
-      else if (this.postQuality === 'medium' && this.frameMs < 13 && this.container.clientWidth > 820) {
+      } else if (this.post && this.postQuality === 'low') this.setPostQuality('medium')
+      else if (this.post && this.postQuality === 'medium' && this.frameMs < 13 && this.container.clientWidth > 820) {
         this.setPostQuality('high')
       }
       this.fastTime = 0
@@ -1128,6 +1123,7 @@ export class CampusApp {
   }
 
   private setPostQuality(quality: PostQuality) {
+    if (!this.post) return
     this.postQuality = quality
     this.post.setQuality(quality)
     const cap = Math.min(1, this.post.renderScaleCap / this.basePixelRatio)
@@ -1148,7 +1144,7 @@ export class CampusApp {
     this.timer.dispose()
     this.controls.dispose()
     this.environment.dispose()
-    this.post.dispose()
+    this.post?.dispose()
     this.zhixinScene?.dispose()
     this.renderer.dispose()
     this.renderer.forceContextLoss()

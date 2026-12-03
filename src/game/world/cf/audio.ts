@@ -228,6 +228,11 @@ export class CfAudio {
     this.noiseBurst({ duration: 0.26, gain: 0.22, frequency: 380 })
   }
 
+  meteorImpact() {
+    this.tone({ duration: 0.46, gain: 0.22, from: 115, to: 38, type: 'sine' })
+    this.noiseBurst({ duration: 0.32, gain: 0.21, frequency: 720, type: 'lowpass' })
+  }
+
   pickup() {
     this.tone({ duration: 0.09, gain: 0.13, from: 820, to: 1180, type: 'sine' })
     this.tone({ when: 0.07, duration: 0.12, gain: 0.1, from: 1180, to: 1560, type: 'sine' })

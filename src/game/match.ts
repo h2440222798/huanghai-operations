@@ -1,5 +1,6 @@
 import * as THREE from 'three'
 
+import { MeteorStrike, METEOR_RADIUS } from './world/arena/meteorStrike'
 import { BattleEffects, type PickupKind } from './world/arena/effects'
 import { EnemyManager, type EnemyEntity, type EnemyFireRequest } from './world/arena/enemies'
 import { createRandom, type Random } from './world/arena/math'
@@ -112,6 +113,7 @@ const SPEED_COOLDOWN = 0.32
 export class MatchEngine {
   readonly mode: GameModeId
   readonly operator: OperatorId
+  private readonly meteor: MeteorStrike | null
   private ability = { active: 0, cooldown: 0 }
   private equipment: TacticalEquipment
   private options: MatchOptions
@@ -224,6 +226,7 @@ export class MatchEngine {
     this.options = options
     this.mode = options.mode
     this.operator = resolveOperator(options.operator)
+    this.meteor = this.operator === 'astral' ? new MeteorStrike(options.scene, options.renderer, options.camera) : null
     this.meta = getModeMeta(options.mode)
     this.renderer = options.renderer
     this.scene = options.scene
@@ -499,6 +502,7 @@ export class MatchEngine {
         this.squad?.update(dt, this.camera.position, this.field)
       }
     } else if (this.phase === 'intermission') {
+      this.meteor?.reset()
       // 只有挑战模式用 intermission 等下一波，其它模式的中场各自处理
       if (this.mode === 'challenge') {
         this.challenge.intermission = Math.max(0, this.challenge.intermission - dt)
@@ -597,6 +601,7 @@ export class MatchEngine {
     this.audio.dispose()
     this.viewmodel.dispose()
     this.enemies.dispose()
+    this.meteor?.dispose()
     this.effects.dispose()
     this.equipment.dispose()
     this.field.dispose()
@@ -811,6 +816,7 @@ export class MatchEngine {
     this.player.armor = 100
     this.player.respawnTimer = 0
     this.ability = { active: 0, cooldown: 0 }
+    this.meteor?.reset()
     this.equipment.reset()
     this.refillLoadout()
     this.keys.clear()
@@ -1198,6 +1204,7 @@ export class MatchEngine {
     }
 
     this.stats.kills += 1
+    if (this.meteor) this.ability.cooldown = Math.max(0, this.ability.cooldown - 2)
     if (this.operator === 'tide') this.player.armor = Math.min(100, this.player.armor + 8)
     if (headshot) this.stats.headshots += 1
 
@@ -1302,6 +1309,7 @@ export class MatchEngine {
 
   private onPlayerDeath() {
     this.player.dead = true
+    this.meteor?.reset()
     this.ability.active = 0
     this.stats.deaths += 1
     this.triggerHeld = false
@@ -1410,12 +1418,41 @@ export class MatchEngine {
       this.feed('生命值已满，急救未消耗', 'info')
       return
     }
+    if (this.meteor) {
+      const target = this.meteorTarget()
+      if (!target) {
+        this.feed('前方没有落点，请瞄准空地', 'info')
+        return
+      }
+      this.meteor.start(target, this.options.getYaw())
+    } else {
+      this.effects.pulse(this.camera.position.clone().setY(0.19), operator.colors.light, 6, 0.74)
+    }
     this.ability.active = operator.duration
     this.ability.cooldown = operator.cooldown
-    this.effects.pulse(this.camera.position.clone().setY(0.19), operator.colors.light, 6, 0.74)
     this.audio.pickup()
     this.feed(`${operator.name} · ${operator.active}已开启`, 'objective')
     this.pushHud()
+  }
+
+  private meteorTarget(): THREE.Vector3 | null {
+    const origin = this.camera.position
+    const dir = this.camera.getWorldDirection(new THREE.Vector3())
+    this.raycaster.set(origin, dir)
+    this.raycaster.far = 55
+    const hit = this.raycaster.intersectObjects(this.enemies.hitMeshes, false)[0]
+    const ground = dir.y < -0.01 ? -origin.y / dir.y : Infinity
+    const reach = Math.min(hit?.distance ?? Infinity, ground, 55) * Math.hypot(dir.x, dir.z)
+    dir.y = 0
+    dir.normalize()
+    // 沿视线找最后一块可用空地，让建筑挡住指示圈和伤害。
+    let last = 0
+    for (let step = 1; step <= Math.ceil(reach); step++) {
+      const distance = Math.min(step, reach)
+      if (!this.field.isOpen(origin.x + distance * dir.x, origin.z + distance * dir.z, 0.7)) break
+      last = distance
+    }
+    return last >= 3 ? origin.clone().addScaledVector(dir, last).setY(0) : null
   }
 
   private updateAbilities(dt: number) {
@@ -1424,6 +1461,20 @@ export class MatchEngine {
       this.player.health = Math.min(100, this.player.health + 7 * Math.min(dt, this.ability.active))
     }
     this.ability.active = Math.max(0, this.ability.active - dt)
+
+    const strike = this.meteor?.update(dt)
+    if (strike) {
+      this.effects.pulse(strike.clone().setY(0.18), '#ffae59', METEOR_RADIUS, 0.85)
+      this.audio.meteorImpact()
+      for (const enemy of this.enemies.list) {
+        const p = enemy.group.position
+        if (enemy.alive && enemy.active && p.distanceToSquared(strike) <= METEOR_RADIUS ** 2
+          && this.field.hasClearPath(strike.x, strike.z, p.x, p.z)) {
+          this.enemies.damage(enemy.id, 165, 'body')
+          this.hitMarker = 0.22
+        }
+      }
+    }
 
     const impact = this.equipment.update(dt, this.field)
     if (!impact) return

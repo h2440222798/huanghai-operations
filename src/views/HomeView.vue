@@ -227,8 +227,16 @@ function enterBattle() {
             <span>鼠标灵敏度</span>
             <b>{{ store.sensitivity.toFixed(2) }}×</b>
           </div>
-          <input v-model.number="store.sensitivity" type="range" min="0.4" max="2.2" step="0.05" />
+          <input v-model.number="store.sensitivity" type="range" aria-label="鼠标灵敏度" min="0.2" max="2.2" step="0.05" />
         </div>
+
+        <label class="gadget-picker">
+          <span>画面模式</span>
+          <select v-model="store.cinematic">
+            <option :value="false">流畅</option>
+            <option :value="true">电影画质</option>
+          </select>
+        </label>
 
         <section class="operator-picker" aria-label="选择出战角色">
           <div class="operator-picker__head">
@@ -291,7 +299,7 @@ function enterBattle() {
 
 .operator-picker__grid {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(48px, 1fr));
   gap: 5px;
   margin: 9px 0;
 }
