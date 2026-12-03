@@ -39,6 +39,16 @@ export const OPERATORS = {
       glove: '#293d34', accent: '#d6ef78', light: '#aaed90',
     },
   },
+  astral: {
+    name: '星落', role: '星术', active: '天坠陨星', passive: '星火回流',
+    description: '用准星指定前方落点，陨石在 1.6 秒后撞击，对 8 米内的对手造成伤害。',
+    passiveDescription: '每次亲自击倒对手，陨星冷却缩短 2 秒。',
+    duration: 1.6, cooldown: 24,
+    colors: {
+      shell: '#465367', shellDark: '#313348', fabric: '#312f40', rubber: '#1c1922',
+      glove: '#3c3443', accent: '#ff905a', light: '#ffc87f',
+    },
+  },
   ember: {
     name: '余烬', role: '救援', active: '战地急救', passive: '医疗专精',
     description: '受伤时可启动，在 5 秒内恢复最多 35 点生命。',

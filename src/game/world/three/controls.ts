@@ -65,6 +65,9 @@ export class FirstPersonController {
   private fovLerp = 6
   /** 指针锁定瞬间 Chromium 会给出一帧巨大的 movement 跳变，此时段内丢弃鼠标输入 */
   private ignoreMouseUntil = 0
+  private firstLockedMove = true
+  private lookX = 0
+  private lookY = 0
   private domElement: HTMLElement
   private colliders: CircleCollider[]
   private bounds: FpsBounds
@@ -135,6 +138,7 @@ export class FirstPersonController {
 
   deactivate() {
     this.enabled = false
+    this.lookX = this.lookY = 0
     this.gliding = false
     if (document.pointerLockElement === this.domElement) document.exitPointerLock()
   }
@@ -181,18 +185,22 @@ export class FirstPersonController {
   }
   private onMouseMove = (e: MouseEvent) => {
     if (!this.enabled || document.pointerLockElement !== this.domElement) return
-    if (performance.now() < this.ignoreMouseUntil) return
-    // 单帧鼠标位移钳制，防止锁定瞬间的大跳变把视角甩向天空
-    const mx = THREE.MathUtils.clamp(e.movementX, -150, 150)
-    const my = THREE.MathUtils.clamp(e.movementY, -150, 150)
-    this.yaw -= mx * 0.0022 * this.lookScale * this.sensitivity
-    this.pitch -= my * 0.0022 * this.lookScale * this.sensitivity
-    const lim = Math.PI / 2 - 0.05
-    this.pitch = THREE.MathUtils.clamp(this.pitch, -lim, lim)
+    if (e.timeStamp < this.ignoreMouseUntil) return
+    if (!Number.isFinite(e.movementX) || !Number.isFinite(e.movementY)) return
+    if (this.firstLockedMove) {
+      if (e.movementX === 0 && e.movementY === 0) return
+      this.firstLockedMove = false
+      // 有些设备等玩家第一次动鼠标才报告光标回中的位移。
+      if (Math.max(Math.abs(e.movementX), Math.abs(e.movementY)) > 64) return
+    }
+    this.lookX += e.movementX
+    this.lookY += e.movementY
   }
   private onPointerLockChange = () => {
+    this.lookX = this.lookY = 0
     if (document.pointerLockElement === this.domElement) {
       // 锁定刚建立时同样丢弃一小段鼠标事件
+      this.firstLockedMove = true
       this.ignoreMouseUntil = performance.now() + 250
       return
     }
@@ -205,6 +213,14 @@ export class FirstPersonController {
 
   update(camera: THREE.PerspectiveCamera, dt: number) {
     if (!this.enabled) return
+
+    // 一帧内的事件共享旋转上限，丢弃卡帧或光标回中产生的多余位移。
+    const gain = this.lookScale * this.sensitivity
+    this.yaw -= THREE.MathUtils.clamp(this.lookX * 0.0016 * gain, -0.9, 0.9)
+    const pitchStep = THREE.MathUtils.clamp(this.lookY * 0.0014 * gain, -0.20, 0.20)
+    const limit = Math.PI / 2 - 0.05
+    this.pitch = THREE.MathUtils.clamp(this.pitch - pitchStep, -limit, limit)
+    this.lookX = this.lookY = 0
 
     // 滑翔状态合法性：落地或上升段自动收起
     if (this.grounded || this.vy >= 0) this.gliding = false

@@ -34,7 +34,7 @@ interface Pickup {
 
 interface Pulse {
   mesh: THREE.Mesh
-  material: THREE.MeshBasicMaterial
+  material: THREE.ShaderMaterial
   geometry: THREE.BufferGeometry
   life: number
   maxLife: number
@@ -86,10 +86,31 @@ export class BattleEffects {
 
   /** 地面能量脉冲：技能落地、治疗、护盾破碎等通用反馈 */
   pulse(position: THREE.Vector3, color: string, maxScale = 2.2, life = 0.5) {
-    const geometry = new THREE.RingGeometry(0.55, 0.82, 40)
-    const material = new THREE.MeshBasicMaterial({
-      color, transparent: true, opacity: 0.9, side: THREE.DoubleSide,
-      depthWrite: false, blending: THREE.AdditiveBlending,
+    const geometry = new THREE.RingGeometry(0.46, 1, 48)
+    const material = new THREE.ShaderMaterial({
+      uniforms: { uTint: { value: new THREE.Color(color) }, uPhase: { value: 0 } },
+      vertexShader: `
+        varying vec2 vPoint;
+        void main() {
+          vPoint = position.xy;
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }`,
+      fragmentShader: `
+        varying vec2 vPoint;
+        uniform vec3 uTint;
+        uniform float uPhase;
+        void main() {
+          float r = length(vPoint);
+          float w = max(fwidth(r), 0.018);
+          float front = 1.0 - smoothstep(0.012, 0.012 + w, abs(r - 0.96));
+          float wake = 1.0 - smoothstep(0.01, 0.01 + w, abs(r - 0.73));
+          float ripples = sin(40.0 * r - 8.0 * uPhase) * 0.5 + 0.5;
+          float alpha = front + wake * 0.52 + ripples * 0.17 * smoothstep(0.46, 0.85, r);
+          gl_FragColor = vec4(uTint * 2.1, min(1.0, alpha) * (1.0 - uPhase));
+          #include <tonemapping_fragment>
+          #include <colorspace_fragment>
+        }`,
+      transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
     })
     const mesh = new THREE.Mesh(geometry, material)
     mesh.rotation.x = -Math.PI / 2
@@ -372,7 +393,7 @@ export class BattleEffects {
       pulse.life -= delta
       const progress = 1 - Math.max(0, pulse.life) / pulse.maxLife
       pulse.mesh.scale.setScalar(0.2 + progress * pulse.maxScale)
-      pulse.material.opacity = Math.max(0, 1 - progress) * 0.9
+      pulse.material.uniforms.uPhase!.value = progress
       if (pulse.life <= 0) {
         this.group.remove(pulse.mesh)
         pulse.geometry.dispose()

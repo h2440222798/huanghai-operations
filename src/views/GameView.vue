@@ -87,7 +87,10 @@ async function bootstrap() {
   loading.value = true
   await nextTick()
   try {
-    const app = new CampusApp(container.value, {}, { initialTime: matchTimeOfDay(mode.value) })
+    const app = new CampusApp(container.value, {}, {
+      initialTime: matchTimeOfDay(mode.value),
+      cinematic: store.cinematic,
+    })
     app.setAutoTime(false)
     app.setSensitivity(store.sensitivity)
     appRef.value = app

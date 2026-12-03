@@ -11,6 +11,7 @@ interface Persisted {
   loadout: LoadoutChoice
   lastMode: GameModeId
   sensitivity: number
+  cinematic: boolean
   operator: OperatorId
   gadget: GadgetId
 }
@@ -32,17 +33,20 @@ export const useGameStore = defineStore('game', () => {
     saved.loadout ?? { primary: 'ak47', secondary: 'deagle', melee: 'kukri' },
   )
   const lastMode = ref<GameModeId>(resolveGameMode(saved.lastMode))
-  const sensitivity = ref(saved.sensitivity ?? 1)
+  const sensitivity = ref(typeof saved.sensitivity === 'number' && Number.isFinite(saved.sensitivity)
+    ? Math.max(0.2, Math.min(2.2, saved.sensitivity)) : 1)
+  const cinematic = ref(saved.cinematic === true)
   const operator = ref(resolveOperator(saved.operator))
   const gadget = ref(resolveGadget(saved.gadget))
 
   watch(
-    [loadout, lastMode, sensitivity, operator, gadget],
+    [loadout, lastMode, sensitivity, cinematic, operator, gadget],
     () => {
       const payload: Persisted = {
         loadout: loadout.value,
         lastMode: lastMode.value,
         sensitivity: sensitivity.value,
+        cinematic: cinematic.value,
         operator: operator.value,
         gadget: gadget.value,
       }
@@ -59,5 +63,5 @@ export const useGameStore = defineStore('game', () => {
     loadout.value = { ...loadout.value, [slot]: id }
   }
 
-  return { loadout, lastMode, sensitivity, operator, gadget, setWeapon }
+  return { loadout, lastMode, sensitivity, cinematic, operator, gadget, setWeapon }
 })
