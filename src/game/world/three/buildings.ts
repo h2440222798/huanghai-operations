@@ -15,14 +15,16 @@ import {
 } from './materials'
 import { makeSignTexture, makeClockTexture } from './textures'
 import { type FacadeVariant } from './pbrTextures'
-import { offsetBoxUv, scaleBoxUv, scaleUv } from './procedural'
+import { colorTexture, createCanvas, offsetBoxUv, scaleBoxUv, scaleUv } from './procedural'
 
 /** 按建筑名称确定立面风格：图书馆用幕墙，实验楼偏混凝土，宿舍偏砖墙 */
 export function facadeVariantFor(name: string): FacadeVariant {
   const hash = hashString(name)
+  if (/知新楼|知行楼|知诚楼|知明楼/.test(name)) return 'tile'
+  if (/知信楼|公寓|宿舍/.test(name)) return 'brick'
   if (name.includes('图书馆') || name.includes('图书')) return 'glass'
   if (name.includes('实验') || name.includes('科技')) return hash % 3 === 0 ? 'tile' : 'concrete'
-  if (name.includes('公寓') || name.includes('宿舍') || name.includes('住宅')) {
+  if (name.includes('住宅')) {
     return hash % 3 === 0 ? 'tile' : 'brick'
   }
   const list: FacadeVariant[] = ['tile', 'brick', 'concrete', 'tile', 'concrete', 'brick']
@@ -684,14 +686,161 @@ export interface GenericBuildingOptions {
   accentColor?: string
 }
 
+// 知新楼门厅上方的金属帆形装饰。
+function facadeSail() {
+  const { canvas, ctx } = createCanvas(256, 256)
+  const gold = ctx.createLinearGradient(0, 0, 180, 256)
+  gold.addColorStop(0, '#ac8555')
+  gold.addColorStop(0.55, '#fff2c4')
+  gold.addColorStop(1, '#a17237')
+  ctx.fillStyle = ctx.strokeStyle = gold
+  ctx.lineWidth = 9
+  ctx.shadowColor = '#152c36'
+  ctx.shadowBlur = 5
+  ctx.shadowOffsetY = 5
+  ctx.beginPath()
+  ctx.moveTo(124, 18)
+  ctx.quadraticCurveTo(117, 101, 45, 158)
+  ctx.lineTo(124, 157)
+  ctx.closePath()
+  ctx.moveTo(137, 65)
+  ctx.lineTo(137, 157)
+  ctx.lineTo(209, 153)
+  ctx.closePath()
+  ctx.fill()
+  ctx.beginPath()
+  ctx.moveTo(28, 136)
+  ctx.bezierCurveTo(10, 250, 234, 251, 226, 135)
+  ctx.moveTo(52, 177)
+  ctx.bezierCurveTo(108, 208, 149, 146, 204, 177)
+  ctx.stroke()
+  return new THREE.Mesh(new THREE.PlaneGeometry(2, 2),
+    new THREE.MeshStandardMaterial({ map: colorTexture(canvas), alphaTest: 0.25, roughness: 0.43 }))
+}
+
+/** 主教学楼的玻璃门厅、立面塔柱、竖排楼名和屋顶花架。 */
+function addTeachingFront(g: THREE.Group, o: GenericBuildingOptions, h: number) {
+  const main = o.name.includes('知新楼')
+  const coral = o.name.includes('知诚楼')
+  const half = main ? 4.2 : coral ? 2.5 : 2.05
+  const z = o.d / 2
+  const pier = main ? 3.25 : 1.75
+  const top = h + (main ? 3.25 : 1.2)
+  const white = paint('#faf9f5', 0.79)
+  const glazing = facadeMaterial('glass').clone()
+  glazing.color.setRGB(1.2, 1.84, 1.9)
+  const trim: THREE.BufferGeometry[] = []
+  const towers: THREE.BufferGeometry[] = []
+  const glass = (x: number, width: number, front: number, height: number) => {
+    const geo = new THREE.PlaneGeometry(width, height)
+    scaleUv(geo, width / 6.2, height / 6.2)
+    const panel = new THREE.Mesh(geo, glazing)
+    panel.position.set(x, height / 2, front)
+    panel.receiveShadow = true
+    g.add(panel)
+  }
+  glass(0, half * 2, z + 0.57, h + 0.65)
+  for (const sign of [-1, 1]) {
+    const x = sign * (half + pier / 2)
+    towers.push(boxGeo(pier, top, 3.15, x, top / 2, z + 0.21))
+    trim.push(boxGeo(0.16, top + 0.65, 3.32, sign * (half + pier), (top + 0.65) / 2, z + 0.25))
+    if (main) glass(sign * (half + 0.38), 0.76, z + 1.8, top)
+    if (!main && !coral) glass(sign * (o.w / 2 - 4.5), 3.5, z + 0.14, h)
+  }
+  if (coral) {
+    for (let i = 1; i <= o.floors; i++) {
+      trim.push(boxGeo(half * 2, 0.24, 1.35, 0, 3.1 * i, z + 1.05))
+    }
+  } else {
+    trim.push(boxGeo(o.w, 0.27, 0.56, 0, h + 1.75, z - 0.25))
+    for (let x = 0.3; x <= o.w; x += 3.05) {
+      trim.push(boxGeo(0.32, 1.1, 0.48, x - o.w / 2, h + 1.2, z - 0.24))
+    }
+    trim.push(boxGeo(half * 2, 0.2, 0.35, 0, h + 0.7, z + 0.59))
+  }
+  for (let y = 3.1; y < h - 0.1; y += 3.1) {
+    trim.push(boxGeo(o.w + 0.14, 0.14, o.d + 0.18, 0, y, 0))
+  }
+  addMeshFromGeos(g, towers, coral ? paint('#dc8174', 0.79) : white)
+  addMeshFromGeos(g, trim, white)
+
+  const canopy = Math.min(half * 2.1, 7.6)
+  const stone = [
+    boxGeo(canopy, 0.35, 2.65, 0, 3.16, z + 1.87),
+    boxGeo(canopy + 1, 0.22, 3, 0, 0.12, z + 2),
+    boxGeo(canopy + 0.5, 0.21, 2.65, 0, 0.32, z + 1.82),
+  ]
+  for (const s of [-1, 1]) stone.push(cylGeo(0.21, 0.23, 3, s * canopy * 0.36, 1.5, z + 2.65))
+  addMeshFromGeos(g, stone, paintedStone('#bb9780'))
+  const doors = new THREE.Mesh(box(canopy * 0.68, 2.6, 0.24), glazing)
+  const frames: THREE.BufferGeometry[] = []
+  for (let i = -2; i <= 2; i++) {
+    frames.push(boxGeo(0.074, 2.62, 0.1, i * canopy * 0.17, 1.71, z + 0.83))
+  }
+  for (const level of [0.46, 2.55, 2.97]) {
+    frames.push(boxGeo(canopy * 0.69, 0.075, 0.13, 0, level, z + 0.83))
+  }
+  for (const sign of [-1, 1]) {
+    frames.push(boxGeo(0.032, 0.52, 0.04, sign * 0.16, 1.43, z + 0.93))
+  }
+  addMeshFromGeos(g, frames, paint('#99a8b4', 0.4, 0.4))
+  doors.position.set(0, 1.7, z + 0.69)
+  g.add(doors)
+  if (main) {
+    const sail = facadeSail()
+    sail.position.set(0, 12.42, z + 0.64)
+    g.add(sail)
+    const marquee = signPlane('青 岛 黄 海 学 院', half * 1.66, 0.75, '#662730', '#ffd9ab')
+    marquee.position.set(0, 5.15, z + 0.7)
+    g.add(marquee)
+  }
+
+  const { canvas, ctx } = createCanvas(192, 672)
+  ctx.font = 'bold 157px KaiTi, STKaiti, serif'
+  ctx.textAlign = 'center'
+  ctx.textBaseline = 'middle'
+  ctx.fillStyle = coral ? '#fff7e8' : '#727e89'
+  ctx.shadowColor = '#152737'
+  ctx.shadowOffsetX = 5
+  ctx.shadowOffsetY = 6
+  ctx.shadowBlur = 3
+  Array.from(o.name.slice(-3)).forEach((char, i) => ctx.fillText(char, 96, 112 + i * 224))
+  const size = main ? 1.42 : 1.06
+  const letters = new THREE.Mesh(new THREE.PlaneGeometry(size, size * 3.5),
+    new THREE.MeshStandardMaterial({ map: colorTexture(canvas), alphaTest: 0.25 }))
+  letters.position.set(half + pier * (main ? 0.61 : 0.5), top - 3.72, z + 1.82)
+  g.add(letters)
+}
+
+export function addCourtyardEntry(group: THREE.Group, name: string, width: number, depth: number, floors: number) {
+  const front = depth / 2
+  const x = -width / 8
+  const trim = [
+    boxGeo(7.5, 0.2, 2.1, x, 0.15, front + 0.87),
+    boxGeo(7.4, 0.34, 1.95, x, 3.04, front + 0.84),
+  ]
+  for (const side of [-1, 1]) trim.push(boxGeo(0.53, 2.85, 1.76, x + side * 3.16, 1.46, front + 0.71))
+  for (let floor = 1; floor <= floors; floor++) {
+    trim.push(boxGeo(width + 0.25, 0.39, depth + 0.24, 0, floor * 3.1, 0))
+  }
+  addMeshFromGeos(group, trim, paint('#f6e8d5', 0.8))
+  const doors = new THREE.Mesh(box(5.88, 2.74, 0.7), storefrontMaterial())
+  doors.position.set(x, 1.55, front + 0.18)
+  const sign = signPlane(name, 4.22, 0.65, '#56433b', '#fff3d0')
+  sign.position.set(x, 3.07, front + 1.84)
+  group.add(doors, sign)
+}
+
 /** 通用教学楼/办公楼：窗户楼体 + 女儿墙 + 门牌 */
 export function makeGenericBuilding(o: GenericBuildingOptions): THREE.Group {
   const g = new THREE.Group()
   const h = o.floors * 3.1
   const variant = o.variant ?? facadeVariantFor(o.name)
+  const teaching = /知新楼|知行楼|知诚楼/.test(o.name)
   g.add(
     makeWindowedBox(o.w, h, o.d, o.floors, o.litRatio ?? 0.42, {
       variant,
+      podium: !teaching,
       seed: hashString(o.name),
     }),
   )
@@ -703,8 +852,13 @@ export function makeGenericBuilding(o: GenericBuildingOptions): THREE.Group {
   parapet.castShadow = true
   g.add(parapet)
   g.userData.parapet = parapet
+  g.userData.building = { name: o.name, info: o.info } satisfies BuildingData
+  if (teaching) {
+    addTeachingFront(g, o, h)
+    return g
+  }
   if (o.porch !== false) {
-    const porch = new THREE.Mesh(box(Math.min(8, o.w * 0.32), 3.4, 2), paintedStone('#e2ddd2'))
+    const porch = new THREE.Mesh(box(Math.min(8, o.w * 0.32), 3.4, 2), storefrontMaterial())
     porch.position.set(0, 1.7, o.d / 2 + 0.8)
     porch.castShadow = true
     g.add(porch)
@@ -717,11 +871,10 @@ export function makeGenericBuilding(o: GenericBuildingOptions): THREE.Group {
   const sign = signPlane(o.name, signW, 1.4)
   sign.position.set(0, Math.max(h * 0.62, 3.9), o.d / 2 + 0.06)
   g.add(sign)
-  g.userData.building = { name: o.name, info: o.info } satisfies BuildingData
   return g
 }
 
-/** 学生宿舍楼：较窄的窗户楼体 + 彩色屋顶 + 楼号牌 */
+/** 学生宿舍楼：红砖墙、白色横带和低坡四面屋顶 */
 export function makeDormBlock(o: {
   name: string
   info: string
@@ -741,17 +894,36 @@ export function makeDormBlock(o: {
   g.add(
     makeWindowedBox(w, h, d, floors, o.litRatio ?? 0.5, {
       variant: o.variant ?? facadeVariantFor(o.name),
+      podium: false,
       roofDetails: o.roofDetails ?? false,
       seed: hashString(o.name) + Math.round(w * 13 + d * 7),
     }),
   )
-  const roof = new THREE.Mesh(box(w + 1.4, 0.9, d + 1.4), tintedRoof(o.roofColor ?? '#a8503f'))
-  roof.position.y = h + 0.45
+  const roofGeo = box(w + 1.4, 1.23, d + 1.4)
+  const pos = roofGeo.getAttribute('position')
+  for (let i = 0; i < pos.count; i++) {
+    if (pos.getY(i) > 0) {
+      pos.setX(i, pos.getX(i) * 0.72)
+      pos.setZ(i, pos.getZ(i) * 0.034)
+    }
+  }
+  roofGeo.computeVertexNormals()
+  scaleUv(roofGeo, w / 4, d / 4)
+  const roof = new THREE.Mesh(roofGeo, tintedRoof(o.roofColor ?? '#874c3a'))
+  roof.position.y = h + 0.7
   roof.castShadow = true
   g.add(roof)
-  const porch = new THREE.Mesh(box(5, 3, 1.8), paintedStone('#e2ddd2'))
-  porch.position.set(0, 1.5, d / 2 + 0.7)
-  porch.castShadow = true
+  const bands = [
+    boxGeo(5.4, 0.24, 2.1, 0, 2.86, d / 2 + 0.95),
+    boxGeo(5.65, 0.24, 2.35, 0, 0.16, d / 2 + 1),
+  ]
+  for (let i = 0; i <= floors; i++) {
+    bands.push(boxGeo(w + 0.23, i === 0 ? 0.9 : 0.45, d + 0.23, 0, i * 3, 0))
+  }
+  for (const side of [-1, 1]) bands.push(boxGeo(0.51, 2.8, 1.25, side * 2.23, 1.4, d / 2 + 0.55))
+  addMeshFromGeos(g, bands, paintedStone('#fff7e6'))
+  const porch = new THREE.Mesh(box(4.05, 2.5, 0.45), storefrontMaterial())
+  porch.position.set(0, 1.52, d / 2 + 0.16)
   g.add(porch)
   g.userData.building = { name: o.name, info: o.info } satisfies BuildingData
   return g

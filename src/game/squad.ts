@@ -1,5 +1,6 @@
 import * as THREE from 'three'
 
+import { createPerson, squadUniforms } from './world/three/tideOperator'
 import type { BattleEffects } from './world/arena/effects'
 import type { EnemyEntity } from './world/arena/enemies'
 
@@ -7,9 +8,7 @@ export interface SquadMember {
   name: string
   index: number
   group: THREE.Group
-  legL: THREE.Mesh
-  legR: THREE.Mesh
-  torso: THREE.Group
+  person: ReturnType<typeof createPerson>
   killCount: number
   fireTimer: number
   target: THREE.Vector3
@@ -39,18 +38,12 @@ export class AllySquad {
   private objectives: THREE.Vector3[] = []
   private scene: THREE.Scene
   private rng = Math.random
-  private bodyMat: THREE.MeshStandardMaterial
-  private armorMat: THREE.MeshStandardMaterial
-  private visorMat: THREE.MeshBasicMaterial
-  private vestMat: THREE.MeshStandardMaterial
+  private markerGeometry = new THREE.OctahedronGeometry(0.095)
+  private markerMaterial = new THREE.MeshBasicMaterial({ color: '#4da3ff' })
 
   constructor(options: AllySquadOptions) {
     this.options = options
     this.scene = options.scene
-    this.bodyMat = new THREE.MeshStandardMaterial({ color: '#2b3a52', roughness: 0.72, metalness: 0.24 })
-    this.armorMat = new THREE.MeshStandardMaterial({ color: '#3f5f8a', roughness: 0.55, metalness: 0.4 })
-    this.visorMat = new THREE.MeshBasicMaterial({ color: '#66d4ff' })
-    this.vestMat = new THREE.MeshStandardMaterial({ color: '#22303f', roughness: 0.85, metalness: 0.15 })
   }
 
   get count() {
@@ -68,6 +61,7 @@ export class AllySquad {
       member.group.position.set(center.x + Math.cos(angle) * radius, 0, center.z + Math.sin(angle) * radius)
       member.target = center.clone()
       this.scene.add(member.group)
+      member.person.update(0, false, this.scene)
       this.members.push(member)
     }
   }
@@ -148,89 +142,20 @@ export class AllySquad {
         }
       }
 
-      // 简易步行动画
-      const swing = moving ? Math.sin(performance.now() * 0.012 + member.index) * 0.45 : 0
-      member.legL.rotation.x = swing
-      member.legR.rotation.x = -swing
-      member.torso.position.y = 1.0 + (moving ? Math.abs(Math.sin(performance.now() * 0.012)) * 0.04 : 0)
+      member.person.update(dt, moving, this.scene)
     }
   }
 
   private buildMember(name: string, index: number): SquadMember {
     const group = new THREE.Group()
-
-    const legs = new THREE.Group()
-    const legGeometry = new THREE.BoxGeometry(0.22, 0.78, 0.26)
-    const legL = new THREE.Mesh(legGeometry, this.bodyMat)
-    legL.position.set(-0.13, 0.39, 0)
-    const legR = new THREE.Mesh(legGeometry, this.bodyMat)
-    legR.position.set(0.13, 0.39, 0)
-    legs.add(legL, legR)
-    group.add(legs)
-
-    const torso = new THREE.Group()
-    const chest = new THREE.Mesh(new THREE.BoxGeometry(0.54, 0.62, 0.34), this.armorMat)
-    chest.position.y = 0.34
-    torso.add(chest)
-
-    // 战术背心 + 肩甲，避免远看只是一块蓝板
-    const vest = new THREE.Mesh(new THREE.BoxGeometry(0.58, 0.42, 0.4), this.vestMat)
-    vest.position.set(0, 0.36, 0.01)
-    torso.add(vest)
-
-    const shoulderGeo = new THREE.BoxGeometry(0.18, 0.18, 0.3)
-    for (const side of [-1, 1]) {
-      const pad = new THREE.Mesh(shoulderGeo, this.armorMat)
-      pad.position.set(side * 0.36, 0.58, 0)
-      torso.add(pad)
-
-      const arm = new THREE.Mesh(new THREE.BoxGeometry(0.15, 0.46, 0.16), this.bodyMat)
-      arm.position.set(side * 0.36, 0.3, side === -1 ? 0.06 : 0.12)
-      arm.rotation.x = side === -1 ? -0.55 : -0.2
-      torso.add(arm)
-    }
-
-    const head = new THREE.Mesh(new THREE.BoxGeometry(0.3, 0.3, 0.3), this.bodyMat)
-    head.position.y = 0.86
-    torso.add(head)
-
-    const helmet = new THREE.Mesh(new THREE.SphereGeometry(0.18, 12, 8, 0, Math.PI * 2, 0, Math.PI / 1.8), this.armorMat)
-    helmet.position.y = 0.9
-    torso.add(helmet)
-
-    const visor = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.08, 0.04), this.visorMat)
-    visor.position.set(0, 0.88, 0.16)
-    torso.add(visor)
-
-    // 步枪：斜挎在身前
-    const rifle = new THREE.Mesh(
-      new THREE.BoxGeometry(0.08, 0.1, 0.86),
-      new THREE.MeshStandardMaterial({ color: '#1b1d22', roughness: 0.5, metalness: 0.6 }),
-    )
-    rifle.position.set(0.24, 0.42, 0.32)
-    rifle.rotation.x = 0.16
-    torso.add(rifle)
-
-    // 头顶蓝方标识
-    const marker = new THREE.Mesh(
-      new THREE.OctahedronGeometry(0.12),
-      new THREE.MeshBasicMaterial({ color: '#4da3ff' }),
-    )
-    marker.position.y = 1.15
-    torso.add(marker)
-
-    torso.position.y = 0.78
-    group.add(torso)
-    group.position.y = 0
+    const person = createPerson(squadUniforms[index % squadUniforms.length]!, 'ally')
+    const marker = new THREE.Mesh(this.markerGeometry, this.markerMaterial)
+    marker.position.y = 2.16
+    group.add(person.group, marker)
     group.rotation.y = index * 0.7
 
     return {
-      name,
-      index,
-      group,
-      legL,
-      legR,
-      torso,
+      name, index, group, person,
       killCount: 0,
       fireTimer: 0.4 + index * 0.2,
       target: new THREE.Vector3(),
@@ -240,16 +165,11 @@ export class AllySquad {
 
   dispose() {
     for (const member of this.members) {
-      member.group.traverse((object) => {
-        const mesh = object as THREE.Mesh
-        mesh.geometry?.dispose()
-      })
+      member.person.dispose()
       member.group.removeFromParent()
     }
     this.members = []
-    this.bodyMat.dispose()
-    this.armorMat.dispose()
-    this.visorMat.dispose()
-    this.vestMat.dispose()
+    this.markerGeometry.dispose()
+    this.markerMaterial.dispose()
   }
 }

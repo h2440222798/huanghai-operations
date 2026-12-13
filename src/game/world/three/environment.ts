@@ -3,9 +3,7 @@ import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js'
 
 import {
   asphaltMaterial,
-  barkMaterial,
   grassMaterial,
-  leafMaterial,
   metalMaterial,
   paint,
   paverMaterial,
@@ -14,6 +12,8 @@ import {
   stoneMaterial,
   wetSandMaterial,
 } from './materials'
+import { contactMaterial } from './groundContact'
+import { campusPhoto } from './campusPhotos'
 import { crosswalkTexture } from './pbrTextures'
 import { scaleUv } from './procedural'
 
@@ -207,14 +207,16 @@ export function makeRoad(
     scaleUv(walkGeo, walkW / 3.2, walkH / 3.2)
     const walk = new THREE.Mesh(walkGeo, paverMaterial())
     walk.position.set(x, walkY, z)
+    walk.userData.pavement = true
     walk.receiveShadow = true
     g.add(walk)
   }
 
   const roadGeo = new THREE.PlaneGeometry(w, h).rotateX(-Math.PI / 2)
-  scaleUv(roadGeo, w / 8, h / 8)
+  scaleUv(roadGeo, w / 3.2, h / 3.2)
   const road = new THREE.Mesh(roadGeo, asphaltMaterial())
   road.position.set(x, roadY, z)
+  road.userData.pavement = true
   road.receiveShadow = true
   g.add(road)
   return g
@@ -315,6 +317,7 @@ export function makePavementDisc(x: number, z: number, r: number): THREE.Mesh {
 }
 
 export interface ApronRect {
+  forecourt?: boolean
   x: number
   z: number
   w: number
@@ -330,7 +333,15 @@ export function makeBuildingAprons(rects: ApronRect[]): THREE.Mesh | null {
   if (rects.length === 0) return null
   const geos: THREE.BufferGeometry[] = []
   rects.forEach((r, i) => {
-    const geo = new THREE.PlaneGeometry(r.w, r.d).rotateX(-Math.PI / 2)
+    const geo = new THREE.PlaneGeometry(r.w, r.d, Math.ceil(r.w), Math.ceil(r.d)).rotateX(-Math.PI / 2)
+    const pos = geo.getAttribute('position')
+    const colors = new Float32Array(pos.count * 3)
+    for (let j = 0; j < pos.count; j++) {
+      const edge = Math.min(r.w / 2 - Math.abs(pos.getX(j)), r.d / 2 - Math.abs(pos.getZ(j)))
+      const shade = r.forecourt ? 1 : 1 - THREE.MathUtils.smoothstep(edge, 0.5, 4.6) * 0.48
+      colors.fill(shade, j * 3, j * 3 + 3)
+    }
+    geo.setAttribute('color', new THREE.BufferAttribute(colors, 3))
     scaleUv(geo, r.w / 3.2, r.d / 3.2)
     // 每块铺装抬高一丝，避免相邻建筑铺装重叠时闪面
     geo.translate(r.x, 0.09 + (i % 16) * 0.0014, r.z)
@@ -338,8 +349,14 @@ export function makeBuildingAprons(rects: ApronRect[]): THREE.Mesh | null {
   })
   const merged = mergeGeometries(geos, false)
   if (!merged) return null
-  const mesh = new THREE.Mesh(merged, paverMaterial())
+  const apronMaterial = paverMaterial().clone()
+  apronMaterial.vertexColors = true
+  const mesh = new THREE.Mesh(merged, apronMaterial)
   mesh.name = 'buildingAprons'
+  mesh.userData.aprons = geos.map(geo => {
+    geo.computeBoundingBox()
+    return geo.boundingBox!
+  })
   mesh.receiveShadow = true
   return mesh
 }
@@ -348,9 +365,10 @@ export function makeBuildingAprons(rects: ApronRect[]): THREE.Mesh | null {
 export function makeParkingLot(x: number, z: number, w: number, d: number): THREE.Group {
   const g = new THREE.Group()
   const lotGeo = new THREE.PlaneGeometry(w, d).rotateX(-Math.PI / 2)
-  scaleUv(lotGeo, w / 8, d / 8)
+  scaleUv(lotGeo, w / 3.2, d / 3.2)
   const lot = new THREE.Mesh(lotGeo, asphaltMaterial())
   lot.position.set(x, 0.15, z)
+  lot.userData.pavement = true
   lot.receiveShadow = true
   g.add(lot)
   const lineMat = paint('#e8e8e6', 0.8, 0)
@@ -445,29 +463,35 @@ export interface TreeStyle {
   kind: 'round' | 'pine'
 }
 
-/** 创建一批实例化树木（树干 + 树冠分离的 InstancedMesh），并按实例做颜色变化 */
+/** 带透明剪裁的交叉树片，同一树种的所有树共享一次绘制 */
 export function makeTrees(
   style: TreeStyle,
   positions: { x: number; z: number; y?: number; s: number; rot: number }[],
 ): THREE.InstancedMesh[] {
-  const trunkGeo = new THREE.CylinderGeometry(style.trunkR * 0.62, style.trunkR, style.trunkH, 7)
-  trunkGeo.translate(0, style.trunkH / 2, 0)
-  scaleUv(trunkGeo, 2, style.trunkH / 1.6)
-  const trunks = new THREE.InstancedMesh(trunkGeo, barkMaterial(), positions.length)
+  const height = style.trunkH * (style.kind === 'pine' ? 2.6 : 2.25)
+  const planes = Array.from({ length: 6 }, (_, i) => {
+    const angle = i * Math.PI / 3
+    const geo = new THREE.PlaneGeometry(height * 0.92, height)
+    geo.rotateY(angle).translate(0, height * 0.49, 0)
+    // 一致的树冠法线，避免十字交线一半亮、一半暗。
+    const normals = geo.getAttribute('normal')
+    for (let j = 0; j < normals.count; j++) normals.setXYZ(j, 0, 1, 0)
+    if (i >= 3) {
+      const uv = geo.getAttribute('uv')
+      for (let j = 0; j < uv.count; j++) uv.setX(j, 1 - uv.getX(j))
+    }
+    return geo
+  })
+  const geometry = mergeGeometries(planes, false)
+  planes.forEach(plane => plane.dispose())
+  const crowns = new THREE.InstancedMesh(geometry, new THREE.MeshLambertMaterial({
+    map: campusPhoto(style.kind), alphaTest: 0.4,
+  }), positions.length)
 
-  let crownGeo: THREE.BufferGeometry
-  if (style.kind === 'pine') {
-    crownGeo = new THREE.ConeGeometry(style.trunkR * 9, style.trunkH * 2.2, 9)
-    crownGeo.translate(0, style.trunkH + style.trunkH * 0.95, 0)
-    scaleUv(crownGeo, 3, 2)
-  } else {
-    crownGeo = new THREE.IcosahedronGeometry(style.trunkR * 8.2, 1)
-    crownGeo.scale(1, 0.92, 1)
-    crownGeo.translate(0, style.trunkH + style.trunkR * 5.6, 0)
-    scaleUv(crownGeo, 2.5, 2.5)
-  }
-  const crowns = new THREE.InstancedMesh(crownGeo, leafMaterial(), positions.length)
-
+  const shade = positions.some(p => p.y !== undefined) ? null : new THREE.InstancedMesh(
+    new THREE.PlaneGeometry(height * 0.91, height * 0.75).rotateX(-Math.PI / 2),
+    contactMaterial(), positions.length,
+  )
   const matrix = new THREE.Matrix4()
   const quat = new THREE.Quaternion()
   const euler = new THREE.Euler()
@@ -485,8 +509,11 @@ export function makeTrees(
     const sy = p.s * (0.9 + (((i * 17) % 100) / 100) * 0.24)
     const sz = p.s * (0.84 + (((i * 43) % 100) / 100) * 0.34)
     matrix.compose(new THREE.Vector3(p.x, p.y ?? 0, p.z), quat, new THREE.Vector3(sx, sy, sz))
-    trunks.setMatrixAt(i, matrix)
     crowns.setMatrixAt(i, matrix)
+    if (shade) {
+      matrix.makeScale(sx, 1, sz).setPosition(p.x, 0.024, p.z)
+      shade.setMatrixAt(i, matrix)
+    }
 
     const shift = 0.82 + ((i * 37) % 100) / 100 * 0.35
     const warm = ((i * 53) % 100) / 100 * 0.12
@@ -495,13 +522,11 @@ export function makeTrees(
     color.g = Math.min(1, color.g + warm * 0.35)
     crowns.setColorAt(i, color)
   })
-  trunks.instanceMatrix.needsUpdate = true
   crowns.instanceMatrix.needsUpdate = true
   if (crowns.instanceColor) crowns.instanceColor.needsUpdate = true
-  trunks.castShadow = true
   crowns.castShadow = true
-  trunks.receiveShadow = true
-  return [trunks, crowns]
+  crowns.receiveShadow = true
+  return shade ? [shade, crowns] : [crowns]
 }
 
 /** 路灯：灯杆 + 灯头 + （可选）真实点光源 */
@@ -591,7 +616,7 @@ export function plantTrees(
 /** 草地地面：大尺度色块 + 细草纹理 + 法线凹凸 */
 export function makeGround(scene: THREE.Scene): THREE.Mesh {
   const geo = new THREE.PlaneGeometry(1600, 1600).rotateX(-Math.PI / 2)
-  scaleUv(geo, 1600 / 26, 1600 / 26)
+  scaleUv(geo, 1600 / 4, 1600 / 4)
   const ground = new THREE.Mesh(geo, grassMaterial())
   ground.receiveShadow = true
   scene.add(ground)

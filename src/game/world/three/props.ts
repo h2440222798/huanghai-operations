@@ -13,6 +13,7 @@ import {
   trackMaterial,
   woodMaterial,
 } from './materials'
+import { contactMaterial } from './groundContact'
 import { makeFlagTexture } from './textures'
 import { scaleUv } from './procedural'
 import { createBirdFlock, type BirdFlock } from './realBirds'
@@ -442,11 +443,29 @@ export function makeHedge(x: number, z: number, length: number, rotY = 0, height
 /** 树下 / 广场边的花钵 */
 export function makePlanter(x: number, z: number): THREE.Group {
   const g = new THREE.Group()
-  const pot = new THREE.Mesh(new THREE.CylinderGeometry(0.75, 0.6, 0.8, 12), paintedStone('#cfc9bd'))
+  const potGeo = new THREE.LatheGeometry([
+    new THREE.Vector2(0.53, -0.4), new THREE.Vector2(0.54, -0.35),
+    new THREE.Vector2(0.58, -0.33), new THREE.Vector2(0.72, 0.28),
+    new THREE.Vector2(0.76, 0.29), new THREE.Vector2(0.76, 0.4),
+    new THREE.Vector2(0.66, 0.4), new THREE.Vector2(0.63, 0.29),
+  ], 24)
+  scaleUv(potGeo, 4, 0.65)
+  const pot = new THREE.Mesh(potGeo, paintedStone('#d19869'))
+  const shade = new THREE.Mesh(new THREE.PlaneGeometry(2.74, 2.74).rotateX(-Math.PI / 2), contactMaterial())
+  shade.position.y = 0.018
+  g.add(shade)
   pot.position.y = 0.4
   pot.castShadow = true
   g.add(pot)
-  const bush = new THREE.Mesh(new THREE.IcosahedronGeometry(0.8, 1), leafMaterial())
+  const foliage = new THREE.SphereGeometry(0.79, 28, 18)
+  const pos = foliage.getAttribute('position')
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i), y = pos.getY(i), z = pos.getZ(i)
+    const bump = 1 + 0.039 * Math.sin(29 * x + 12 * z) * Math.cos(27 * y)
+    pos.setXYZ(i, x * bump, y * bump, z * bump)
+  }
+  scaleUv(foliage, 4, 2)
+  const bush = new THREE.Mesh(foliage, leafMaterial())
   bush.position.y = 1.15
   bush.scale.set(1.1, 0.85, 1.1)
   bush.castShadow = true

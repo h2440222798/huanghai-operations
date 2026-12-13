@@ -1,5 +1,6 @@
 import * as THREE from 'three'
 
+import { createPerson } from '../three/tideOperator'
 import { makeBarTexture, makeSoftDisc } from './battleTextures'
 import { createSaltlineCreature, preloadSaltlineCreatures, type CreatureInstance } from './saltlineCreatures'
 import { surfaceMaps } from './surfaceTextures'
@@ -64,6 +65,7 @@ export interface EnemyEntity {
   bodyHeight: number
   /** saltline 烘焙模型的骨骼动画实例（程序化模型为 null） */
   creature?: CreatureInstance | null
+  person?: ReturnType<typeof createPerson>
 }
 
 interface Materials {
@@ -82,6 +84,7 @@ interface EnemyModel {
   bodyHeight: number
   flash?: THREE.Sprite
   creature?: CreatureInstance | null
+  person?: ReturnType<typeof createPerson>
 }
 
 const FIRE_RANGE: Record<EnemyKindId, number> = { grunt: 26, skirmisher: 22, brute: 2.6, drone: 24 }
@@ -315,155 +318,30 @@ export class EnemyManager {
     const headY = isBrute ? 2.18 : 1.63
     const headRadius = isBrute ? 0.27 : 0.21
 
-    // 腿
+    const person = createPerson(kind === 'skirmisher' ? 'dune' : 'night', 'opponent')
+    if (isBrute) person.group.scale.setScalar(1.32)
+    group.add(person.group)
+
+    // 保持原有的碰撞尺寸，判定体不参与绘制和投影。
+    const proxy = (geometry: THREE.BufferGeometry, x: number, y: number, part: HitPart) => {
+      const hit = this.buildHitbox(geometry, materials.body, new THREE.Vector3(x, y, 0), part, enemyId)
+      hit.visible = hit.castShadow = false
+      group.add(hit)
+      hitMeshes.push(hit)
+    }
     for (const side of [-1, 1]) {
-      const leg = box(isBrute ? 0.34 : 0.22, isBrute ? 0.95 : 0.74, isBrute ? 0.4 : 0.26, materials.body)
-      leg.position.set(side * (isBrute ? 0.26 : 0.16), isBrute ? 0.48 : 0.37, 0)
-      add(leg)
-      const knee = box(isBrute ? 0.38 : 0.25, isBrute ? 0.18 : 0.13, isBrute ? 0.44 : 0.3, materials.armor)
-      knee.position.set(side * (isBrute ? 0.26 : 0.16), isBrute ? 0.82 : 0.6, 0.02)
-      add(knee)
-      const foot = box(isBrute ? 0.4 : 0.26, isBrute ? 0.15 : 0.11, isBrute ? 0.56 : 0.36, materials.metal)
-      foot.position.set(side * (isBrute ? 0.26 : 0.16), isBrute ? 0.08 : 0.055, isBrute ? 0.1 : 0.07)
-      add(foot)
-      const legHit = this.buildHitbox(
+      proxy(
         new THREE.BoxGeometry(isBrute ? 0.4 : 0.28, isBrute ? 0.95 : 0.74, isBrute ? 0.46 : 0.32),
-        materials.body,
-        new THREE.Vector3(side * (isBrute ? 0.26 : 0.16), isBrute ? 0.48 : 0.37, 0),
-        'leg',
-        enemyId,
+        side * (isBrute ? 0.26 : 0.16), isBrute ? 0.48 : 0.37, 'leg',
       )
-      group.add(legHit)
-      hitMeshes.push(legHit)
     }
-
-    // 躯干与胸甲
-    const torso = box(torsoWidth, torsoHeight, isBrute ? 0.56 : 0.4, materials.body)
-    torso.position.y = torsoY
-    add(torso)
-    const chest = box(torsoWidth * 1.12, torsoHeight * 0.55, isBrute ? 0.64 : 0.46, materials.armor)
-    chest.position.y = torsoY + 0.06
-    add(chest)
-    // 腰部束带，打断大块平面的呆板感
-    const waist = box(torsoWidth * 0.82, isBrute ? 0.2 : 0.16, isBrute ? 0.54 : 0.38, materials.metal)
-    waist.position.y = torsoY - torsoHeight * 0.54
-    add(waist)
-    // 胸口装甲条
-    for (let band = 0; band < 2; band += 1) {
-      const strip = box(torsoWidth * 0.92, 0.06, isBrute ? 0.68 : 0.5, materials.armor)
-      strip.position.set(0, torsoY + torsoHeight * 0.18 + band * 0.16, 0)
-      add(strip)
-    }
-
-    // 肩甲
-    for (const side of [-1, 1]) {
-      const pad = box(isBrute ? 0.42 : 0.26, isBrute ? 0.34 : 0.2, isBrute ? 0.52 : 0.36, materials.armor)
-      pad.position.set(side * (torsoWidth / 2 + (isBrute ? 0.14 : 0.1)), torsoY + torsoHeight * 0.34, 0)
-      pad.rotation.z = side * 0.18
-      add(pad)
-      const strip = box(isBrute ? 0.06 : 0.045, isBrute ? 0.26 : 0.18, isBrute ? 0.14 : 0.1, materials.visor)
-      strip.position.set(side * (torsoWidth / 2 + (isBrute ? 0.12 : 0.09)), torsoY + torsoHeight * 0.3, isBrute ? 0.3 : 0.22)
-      group.add(strip)
-    }
-
-    // 颈部
-    const neck = new THREE.Mesh(new THREE.CylinderGeometry(0.1, 0.13, 0.16, 8), materials.metal)
-    neck.position.y = headY - headRadius - 0.04
-    group.add(neck)
-
-    // 头 + 发光面罩
-    const head = new THREE.Mesh(new THREE.SphereGeometry(headRadius, 14, 10), materials.body)
-    head.position.y = headY
-    head.scale.set(1, isBrute ? 0.85 : 1, 0.95)
-    add(head)
-    const headHit = this.buildHitbox(
-      new THREE.SphereGeometry(headRadius * 1.18, 12, 10),
-      materials.body,
-      new THREE.Vector3(0, headY, 0),
-      'head',
-      enemyId,
-    )
-    group.add(headHit)
-    hitMeshes.push(headHit)
-
-    const visor = box(isBrute ? 0.34 : 0.24, isBrute ? 0.1 : 0.07, 0.08, materials.visor)
-    visor.position.set(0, headY + 0.01, headRadius * 0.94)
-    group.add(visor)
-    // 面罩光晕：黑暗中也能一眼识别敌人
-    const halo = new THREE.Sprite(new THREE.SpriteMaterial({
-      map: this.flashTexture, color: spec.visor, transparent: true,
-      opacity: isBrute ? 0.55 : 0.7, depthWrite: false, blending: THREE.AdditiveBlending,
-    }))
-    halo.position.set(0, headY, headRadius * 0.7)
-    halo.scale.setScalar(isBrute ? 1.5 : 1.05)
-    group.add(halo)
-    // 胸口能量核心
-    const core = new THREE.Mesh(new THREE.SphereGeometry(isBrute ? 0.11 : 0.07, 10, 8), materials.visor)
-    core.position.set(0, torsoY + 0.05, isBrute ? 0.36 : 0.25)
-    group.add(core)
-    const coreRing = new THREE.Mesh(new THREE.TorusGeometry(isBrute ? 0.19 : 0.13, 0.022, 5, 16), materials.metal)
-    coreRing.position.copy(core.position)
-    group.add(coreRing)
-
-    // 躯干命中盒
-    const torsoHit = this.buildHitbox(
-      new THREE.BoxGeometry(torsoWidth * 1.16, torsoHeight * 1.05, isBrute ? 0.7 : 0.52),
-      materials.armor,
-      new THREE.Vector3(0, torsoY, 0),
-      'body',
-      enemyId,
-    )
-    group.add(torsoHit)
-    hitMeshes.push(torsoHit)
-
-    const armY = torsoY + torsoHeight * 0.12
-    if (isBrute) {
-      // 重装：粗壮双臂与金属拳套
-      for (const side of [-1, 1]) {
-        const armGroup = new THREE.Group()
-        armGroup.position.set(side * (torsoWidth / 2 + 0.18), armY + 0.04, 0.02)
-        armGroup.rotation.z = side * -0.08
-        group.add(armGroup)
-        const upper = box(0.3, 0.62, 0.34, materials.armor)
-        upper.position.y = -0.18
-        armGroup.add(upper)
-        const forearm = box(0.36, 0.5, 0.4, materials.body)
-        forearm.position.set(0, -0.64, 0.08)
-        armGroup.add(forearm)
-        const fist = box(0.42, 0.28, 0.46, materials.metal)
-        fist.position.set(0, -0.9, 0.16)
-        armGroup.add(fist)
-        for (let spike = 0; spike < 3; spike += 1) {
-          const claw = new THREE.Mesh(new THREE.ConeGeometry(0.05, 0.2, 4), materials.metal)
-          claw.position.set((spike - 1) * 0.13, -0.86, 0.4)
-          claw.rotation.x = Math.PI / 2
-          armGroup.add(claw)
-        }
-        if (side === 1) arm = armGroup
-      }
-      gunTip = null
-      bodyHeight = 3.1
-      return { group, hitMeshes, gunTip, arm, bodyHeight }
-    }
-
-    // 左臂
-    const leftArm = box(0.18, 0.62, 0.22, materials.body)
-    leftArm.position.set(-(torsoWidth / 2 + 0.12), armY - 0.08, 0.02)
-    leftArm.rotation.z = 0.12
-    add(leftArm)
-
-    // 右臂 + 步枪
-    const rightArmGroup = new THREE.Group()
-    rightArmGroup.position.set(torsoWidth / 2 + 0.14, armY - 0.02, 0)
-    group.add(rightArmGroup)
-    arm = rightArmGroup
-    const upperArm = box(0.18, 0.5, 0.2, materials.body)
-    upperArm.position.y = -0.16
-    rightArmGroup.add(upperArm)
+    proxy(new THREE.SphereGeometry(headRadius * 1.18, 12, 10), 0, headY, 'head')
+    proxy(new THREE.BoxGeometry(torsoWidth * 1.16, torsoHeight * 1.05, isBrute ? 0.7 : 0.52), 0, torsoY, 'body')
+    if (isBrute) return { group, hitMeshes, gunTip, arm, bodyHeight: 3.1, person }
 
     const gun = new THREE.Group()
-    gun.position.set(0, -0.32, 0.24)
-    rightArmGroup.add(gun)
+    gun.position.set(0.12, 1.14, 0.25)
+    group.add(gun)
     const receiver = box(0.12, 0.16, 0.62, materials.metal)
     receiver.position.z = 0.16
     gun.add(receiver)
@@ -487,7 +365,7 @@ export class EnemyManager {
     gun.add(flash)
 
     bodyHeight = spec.height
-    return { group, hitMeshes, gunTip, arm, bodyHeight, flash }
+    return { group, hitMeshes, gunTip, arm, bodyHeight, flash, person }
   }
 
   /* ---------------- 生成 ---------------- */
@@ -507,6 +385,7 @@ export class EnemyManager {
 
     const group = model.group
     group.position.copy(position)
+    model.person?.update(0, false, this.scene)
     group.scale.setScalar(spec.scale * 0.01)
     const healthBar = this.makeHealthBar(spec)
     healthBar.background.position.y = model.bodyHeight + 0.55
@@ -551,6 +430,7 @@ export class EnemyManager {
       hitFlash: 0,
       gunTip: model.gunTip,
       arm: model.arm,
+      person: model.person,
       creature: model.creature ?? null,
       hitMeshes: model.hitMeshes,
       healthBar,
@@ -774,6 +654,10 @@ export class EnemyManager {
 
     // 朝向玩家（模型正面为 +Z）
     const lookTarget = new THREE.Vector3(playerPosition.x, position.y + enemy.bodyHeight * 0.55, playerPosition.z)
+    if (enemy.person) {
+      lookTarget.y = position.y
+      enemy.person.update(delta, direction.lengthSq() > 0.0001, this.scene)
+    }
     enemy.group.lookAt(lookTarget)
     if (spec.flying) {
       const ring = enemy.group.getObjectByName('drone-ring')
@@ -781,7 +665,7 @@ export class EnemyManager {
     }
 
     // 行走 / 悬浮起伏
-    if (!spec.flying) {
+    if (!spec.flying && !enemy.person) {
       enemy.bobPhase += delta * (spec.speed * 2.6)
       enemy.group.position.y += Math.abs(Math.sin(enemy.bobPhase)) * 0.035
     }
@@ -838,7 +722,10 @@ export class EnemyManager {
         continue
       }
 
-      if (stationary) continue
+      if (stationary) {
+        enemy.person?.update(delta, false, this.scene)
+        continue
+      }
       const target = this.hooks.selectTarget?.(enemy, playerPosition)
       const targetPosition = target?.group.position ?? playerPosition
       const { distance, activeRange } = this.moveEnemy(enemy, targetPosition, delta)
@@ -909,6 +796,7 @@ export class EnemyManager {
 
   private removeEnemy(enemy: EnemyEntity, index: number) {
     this.scene.remove(enemy.group)
+    enemy.person?.dispose()
     enemy.group.traverse((object) => {
       const mesh = object as THREE.Mesh
       if (mesh.geometry) mesh.geometry.dispose()
@@ -930,13 +818,7 @@ export class EnemyManager {
       // 对局层可能在回调里清场（例如玩家阵亡直接结束回合），此时数组已缩短
       const enemy = this.enemies[i]
       if (!enemy) continue
-      this.scene.remove(enemy.group)
-      enemy.group.traverse((object) => {
-        const mesh = object as THREE.Mesh
-        if (mesh.geometry) mesh.geometry.dispose()
-        const material = mesh.material as THREE.Material | undefined
-        if (material && !this.isSharedMaterial(material)) material.dispose()
-      })
+      this.removeEnemy(enemy, i)
     }
     this.enemies.length = 0
   }
