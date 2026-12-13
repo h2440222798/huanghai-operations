@@ -1,4 +1,5 @@
 import * as THREE from 'three'
+import { campusPhoto } from './campusPhotos'
 
 import {
   colorTexture,
@@ -13,7 +14,7 @@ import {
 } from './procedural'
 
 /**
- * 校园场景的程序化 PBR 贴图库。
+ * 校园场景的写实贴图与程序化 PBR 材质。
  *
  * 每一类表面都输出「颜色 + 法线 + ORM」三张贴图：
  * - 颜色贴图 sRGB，包含真实的砖缝 / 瓷砖缝 / 沥青骨料 / 草地斑驳；
@@ -59,11 +60,12 @@ export function surfaceMaps(kind: SurfaceKind): SurfaceSet {
 function buildSurface(kind: SurfaceKind): SurfaceSet {
   switch (kind) {
     case 'grass':
-      return grassSurface()
     case 'asphalt':
-      return asphaltSurface()
-    case 'paver':
-      return paverSurface()
+    case 'paver': {
+      const canvas = campusPhoto(kind).image as HTMLCanvasElement
+      const strength = kind === 'paver' ? 1.65 : 1.25
+      return finishSurface(canvas, canvas, canvas.width, strength, kind === 'paver' ? 0.76 : 0.93, 0, 0.06)
+    }
     case 'plaza':
       return plazaSurface()
     case 'roof':
@@ -118,210 +120,6 @@ function finishSurface(
     orm: ormTexture(size, { roughness: rough, metalness: metal, variation, seed }),
     normalScale: normalStrength * 0.5,
   }
-}
-
-/* ------------------------------ 草地 ------------------------------ */
-
-function grassSurface(): SurfaceSet {
-  const size = 768
-  const { canvas, ctx } = createCanvas(size, size)
-  const { canvas: hCanvas, ctx: hctx } = createCanvas(size, size)
-  const rng = seededRandom(20240901)
-
-  // 底色用多尺度噪声：远看得见草坪的深浅块，近看有草叶碎屑
-  const image = ctx.createImageData(size, size)
-  for (let y = 0; y < size; y++) {
-    for (let x = 0; x < size; x++) {
-      const nx = x / size
-      const ny = y / size
-      const clump = fbm(nx, ny, 11, 3, 3)
-      const fine = fbm(nx, ny, 27, 3, 12)
-      const dry = fbm(nx + 0.3, ny + 0.7, 51, 2, 3)
-      let r = 44 + clump * 20 + fine * 12
-      let g = 70 + clump * 26 + fine * 16
-      let b = 31 + clump * 10 + fine * 8
-      if (dry > 0.6) {
-        const t = (dry - 0.6) / 0.4
-        r += t * 34
-        g += t * 24
-        b += t * 6
-      }
-      // 修剪草坪的淡淡条纹
-      const stripe = Math.sin(((x + y * 0.25) / size) * Math.PI * 2 * 3) * 2.2
-      r += stripe
-      g += stripe
-      b += stripe * 0.5
-      const i = (y * size + x) * 4
-      image.data[i] = r
-      image.data[i + 1] = g
-      image.data[i + 2] = b
-      image.data[i + 3] = 255
-    }
-  }
-  ctx.putImageData(image, 0, 0)
-  hctx.fillStyle = '#808080'
-  hctx.fillRect(0, 0, size, size)
-
-  // 草叶：3 万根短线段，颜色随机；同时写入高度图让法线有细节
-  const blades = ['#5a8237', '#446b2b', '#6d9745', '#375c25', '#7aa04c', '#4f7a30']
-  for (let i = 0; i < 26000; i++) {
-    const x = rng() * size
-    const y = rng() * size
-    const len = 2 + rng() * 5
-    const lean = (rng() - 0.5) * 2.4
-    ctx.strokeStyle = blades[(rng() * blades.length) | 0]!
-    ctx.globalAlpha = 0.35 + rng() * 0.5
-    ctx.lineWidth = 1
-    ctx.beginPath()
-    ctx.moveTo(x, y)
-    ctx.lineTo(x + lean, y - len)
-    ctx.stroke()
-    hctx.strokeStyle = rng() > 0.5 ? '#a8a8a8' : '#d0d0d0'
-    hctx.lineWidth = 1
-    hctx.beginPath()
-    hctx.moveTo(x, y)
-    hctx.lineTo(x + lean, y - len)
-    hctx.stroke()
-  }
-  ctx.globalAlpha = 1
-
-  // 三叶草 / 小野花（少量点缀，避免草地像撒了纸屑）
-  for (let i = 0; i < 34; i++) {
-    const x = rng() * size
-    const y = rng() * size
-    const white = rng() > 0.45
-    wrappedCircle(ctx, size, x, y, 1.3 + rng() * 1.3, white ? '#e6e8d2' : '#dccd55')
-    wrappedCircle(hctx, size, x, y, 1.1, '#e0e0e0')
-  }
-
-  return finishSurface(canvas, hCanvas, size, 1.25, 0.94, 0, 0.07, 3)
-}
-
-/* ------------------------------ 沥青 ------------------------------ */
-
-function asphaltSurface(): SurfaceSet {
-  const size = 512
-  const { canvas, ctx } = createCanvas(size, size)
-  const { canvas: hCanvas, ctx: hctx } = createCanvas(size, size)
-  const rng = seededRandom(99821)
-
-  const image = ctx.createImageData(size, size)
-  for (let y = 0; y < size; y++) {
-    for (let x = 0; x < size; x++) {
-      const n = fbm(x / size, y / size, 5, 3, 4)
-      const g = 58 + n * 22 + (grain(x, y, 9) - 0.5) * 9
-      const i = (y * size + x) * 4
-      image.data[i] = g
-      image.data[i + 1] = g + 2
-      image.data[i + 2] = g + 5
-      image.data[i + 3] = 255
-    }
-  }
-  ctx.putImageData(image, 0, 0)
-  hctx.fillStyle = '#808080'
-  hctx.fillRect(0, 0, size, size)
-
-  // 骨料颗粒
-  for (let i = 0; i < 6500; i++) {
-    const x = rng() * size
-    const y = rng() * size
-    const r = 0.5 + rng() * 1.3
-    const light = rng() > 0.45
-    const v = light ? 88 + rng() * 48 : 20 + rng() * 15
-    ctx.fillStyle = `rgb(${v},${v + 1},${v + 3})`
-    ctx.beginPath()
-    ctx.arc(x, y, r, 0, Math.PI * 2)
-    ctx.fill()
-    hctx.fillStyle = light ? '#c0c0c0' : '#585858'
-    hctx.beginPath()
-    hctx.arc(x, y, r, 0, Math.PI * 2)
-    hctx.fill()
-  }
-
-  // 裂缝
-  ctx.strokeStyle = 'rgba(16,18,21,0.75)'
-  hctx.strokeStyle = '#404040'
-  for (let i = 0; i < 7; i++) {
-    let x = rng() * size
-    let y = rng() * size
-    ctx.lineWidth = 1 + rng() * 1.4
-    hctx.lineWidth = 1.4
-    ctx.beginPath()
-    hctx.beginPath()
-    ctx.moveTo(x, y)
-    hctx.moveTo(x, y)
-    for (let s = 0; s < 14; s++) {
-      x += (rng() - 0.5) * 42
-      y += (rng() - 0.5) * 42
-      ctx.lineTo(x, y)
-      hctx.lineTo(x, y)
-    }
-    ctx.stroke()
-    hctx.stroke()
-  }
-
-  // 油渍 / 修补块
-  for (let i = 0; i < 9; i++) {
-    wrappedCircle(ctx, size, rng() * size, rng() * size, 12 + rng() * 44, 'rgba(24,26,29,0.22)')
-  }
-
-  return finishSurface(canvas, hCanvas, size, 1.8, 0.9, 0, 0.06, 11)
-}
-
-/* ------------------------------ 人行道铺装 ------------------------------ */
-
-function paverSurface(): SurfaceSet {
-  const size = 512
-  const { canvas, ctx } = createCanvas(size, size)
-  const { canvas: hCanvas, ctx: hctx } = createCanvas(size, size)
-  const rng = seededRandom(4412)
-  const pw = 128
-  const ph = 64
-  const colors = ['#a09788', '#a89e90', '#948b7d', '#9c8e82', '#8e8174', '#ab9c8a']
-
-  ctx.fillStyle = '#5c574e'
-  ctx.fillRect(0, 0, size, size)
-  hctx.fillStyle = '#4a4a4a'
-  hctx.fillRect(0, 0, size, size)
-
-  for (let row = 0; row * ph < size; row++) {
-    const offset = row % 2 === 0 ? 0 : pw / 2
-    for (let col = -1; col * pw < size + pw; col++) {
-      const x = col * pw + offset + 2
-      const y = row * ph + 2
-      const w = pw - 4
-      const h = ph - 4
-      const base = colors[(rng() * colors.length) | 0]!
-      ctx.fillStyle = base
-      ctx.fillRect(x, y, w, h)
-      // 倒角高光 / 阴影
-      ctx.fillStyle = 'rgba(255,255,255,0.16)'
-      ctx.fillRect(x, y, w, 2)
-      ctx.fillRect(x, y, 2, h)
-      ctx.fillStyle = 'rgba(0,0,0,0.18)'
-      ctx.fillRect(x, y + h - 2, w, 2)
-      ctx.fillRect(x + w - 2, y, 2, h)
-      // 石材颗粒
-      for (let i = 0; i < 26; i++) {
-        const v = rng() > 0.5 ? 255 : 0
-        ctx.fillStyle = `rgba(${v},${v},${v},0.06)`
-        ctx.fillRect(x + rng() * w, y + rng() * h, 1, 1)
-      }
-      hctx.fillStyle = '#c4c4c4'
-      hctx.fillRect(x, y, w, h)
-      hctx.fillStyle = '#e8e8e8'
-      hctx.fillRect(x, y, w, 3)
-      hctx.fillStyle = '#8a8a8a'
-      hctx.fillRect(x, y + h - 3, w, 3)
-    }
-  }
-
-  // 缝隙里的泥土 / 青苔
-  for (let i = 0; i < 70; i++) {
-    wrappedCircle(ctx, size, rng() * size, rng() * size, 2 + rng() * 9, 'rgba(62,74,44,0.22)')
-  }
-
-  return finishSurface(canvas, hCanvas, size, 1.6, 0.88, 0, 0.05, 23)
 }
 
 /* ------------------------------ 广场石材 ------------------------------ */
@@ -794,75 +592,6 @@ export interface FacadeSet {
   normalScale: number
 }
 
-interface FacadePalette {
-  wall: [number, number, number]
-  wallDark: string
-  mortar: string
-  trim: string
-  frame: string
-  glassTop: string
-  glassMid: string
-  glassBottom: string
-  style: 'brick' | 'tile' | 'panel' | 'curtain'
-  normal: number
-  frameWhite: boolean
-}
-
-const FACADE_PALETTES: Record<FacadeVariant, FacadePalette> = {
-  brick: {
-    wall: [150, 96, 76],
-    wallDark: 'rgba(96,58,44,0.5)',
-    mortar: '#c0b3a3',
-    trim: '#ded6c8',
-    frame: '#4d5257',
-    glassTop: '#9db9d0',
-    glassMid: '#375469',
-    glassBottom: '#243a4b',
-    style: 'brick',
-    normal: 2.1,
-    frameWhite: false,
-  },
-  tile: {
-    wall: [214, 206, 190],
-    wallDark: 'rgba(150,142,126,0.45)',
-    mortar: '#a29a8c',
-    trim: '#eee8dc',
-    frame: '#5b6168',
-    glassTop: '#93b4cc',
-    glassMid: '#3a5a72',
-    glassBottom: '#27404f',
-    style: 'tile',
-    normal: 1.3,
-    frameWhite: false,
-  },
-  concrete: {
-    wall: [185, 183, 176],
-    wallDark: 'rgba(120,118,112,0.45)',
-    mortar: '#8e8c86',
-    trim: '#d6d4ce',
-    frame: '#4f555b',
-    glassTop: '#9fbdd4',
-    glassMid: '#3e5d74',
-    glassBottom: '#294356',
-    style: 'panel',
-    normal: 1.0,
-    frameWhite: false,
-  },
-  glass: {
-    wall: [60, 76, 90],
-    wallDark: 'rgba(30,40,50,0.5)',
-    mortar: '#2c3944',
-    trim: '#6b747c',
-    frame: '#6c757d',
-    glassTop: '#9fc1d8',
-    glassMid: '#446a86',
-    glassBottom: '#26465c',
-    style: 'curtain',
-    normal: 1.5,
-    frameWhite: false,
-  },
-}
-
 const FACADE_CACHE = new Map<FacadeVariant, FacadeSet>()
 
 /** 建筑立面贴图组：2×2 个窗单元为一个可平铺 tile（墙面 + 窗户 + 夜晚自发光） */
@@ -874,471 +603,52 @@ export function facadeMaps(variant: FacadeVariant): FacadeSet {
   return set
 }
 
-const FACADE_SIZE = 512
-const FACADE_CELL = 256
-
+// 从外墙色图分离冷色玻璃。凹凸、环境反射和夜景窗灯共用同一遮罩，窗框保持暗色。
 function buildFacade(variant: FacadeVariant): FacadeSet {
-  const palette = FACADE_PALETTES[variant]
-  const size = FACADE_SIZE
-  const cell = FACADE_CELL
-  const { canvas, ctx } = createCanvas(size, size)
-  const { canvas: eCanvas, ctx: ectx } = createCanvas(size, size)
-  const { canvas: hCanvas, ctx: hctx } = createCanvas(size, size)
-  const { canvas: oCanvas, ctx: octx } = createCanvas(size, size)
-  const rng = seededRandom(1000 + variant.length * 977)
+  const map = campusPhoto(variant)
+  const canvas = map.image as HTMLCanvasElement
+  const size = canvas.width
+  const pixels = canvas.getContext('2d')!.getImageData(0, 0, size, size).data
+  const orm = createCanvas(size, size)
+  const light = createCanvas(size, size)
+  const surface = orm.ctx.createImageData(size, size)
+  const emission = light.ctx.createImageData(size, size)
+  const heights = new Float32Array(size * size)
+  for (let i = 0; i < heights.length; i++) {
+    const p = i * 4
+    const r = pixels[p]!, g = pixels[p + 1]!, b = pixels[p + 2]!
+    const pane = THREE.MathUtils.smoothstep(b - r, 5, 22) * THREE.MathUtils.smoothstep(g, 42, 87)
+    heights[i] = 0.64 + g / 255 * 0.14 - pane * 0.42
+    surface.data[p] = 255
+    surface.data[p + 1] = 218 - pane * 162
+    surface.data[p + 2] = 4 + pane * 74
+    surface.data[p + 3] = 255
+    const intensity = variant === 'glass' ? pane * THREE.MathUtils.smoothstep(g, 75, 112) * 0.69 : pane
+    emission.data[p] = 252 * intensity
+    emission.data[p + 1] = 202 * intensity
+    emission.data[p + 2] = 143 * intensity
+    emission.data[p + 3] = 255
+  }
+  orm.ctx.putImageData(surface, 0, 0)
+  light.ctx.putImageData(emission, 0, 0)
 
-  // ---- 墙面 ----
-  ctx.fillStyle = `rgb(${palette.wall[0]},${palette.wall[1]},${palette.wall[2]})`
-  ctx.fillRect(0, 0, size, size)
-  hctx.fillStyle = '#808080'
-  hctx.fillRect(0, 0, size, size)
-  octx.fillStyle = 'rgb(255,214,0)'
-  octx.fillRect(0, 0, size, size)
-  ectx.fillStyle = '#000000'
-  ectx.fillRect(0, 0, size, size)
-
-  drawWallPattern(ctx, hctx, palette, size, rng)
-
-  // ---- 窗单元 / 幕墙 ----
-  const windows: { x: number; y: number; w: number; h: number; cool: boolean; lit: boolean }[] = []
-  if (palette.style === 'curtain') {
-    drawCurtainWall(ctx, ectx, hctx, octx, palette, size, rng, windows)
-  } else {
-    for (let row = 0; row < 2; row++) {
-      for (let col = 0; col < 2; col++) {
-        const cx = col * cell
-        const cy = row * cell
-        drawWindowCell(ctx, ectx, hctx, octx, palette, cx, cy, cell, rng, windows)
-      }
+  // 单独给夜间灯光排布 8×8 个窗格，避免整座校园出现棋盘状亮灯。
+  const lit = createCanvas(768, 768)
+  const random = seededRandom(931 + variant.charCodeAt(0))
+  lit.ctx.fillStyle = '#000'
+  lit.ctx.fillRect(0, 0, 768, 768)
+  for (let row = 0; row < 8; row++) {
+    for (let col = 0; col < 8; col++) {
+      lit.ctx.globalAlpha = random() < 0.48 ? 0.36 + random() * 0.62 : 0.06
+      lit.ctx.drawImage(light.canvas, (col % 2) * size / 2, (row % 2) * size / 2,
+        size / 2, size / 2, col * 96, row * 96, 96, 96)
     }
   }
-
-  // ---- 窗下污渍 / 墙面水痕 ----
-  drawWallGrime(ctx, size, rng)
-
-  // ---- 夜景自发光 ----
-  // 先给所有玻璃一点月光反射，避免未开灯的窗在夜里是一片死黑
-  for (const win of windows) {
-    ectx.fillStyle = 'rgba(74,98,124,0.14)'
-    ectx.fillRect(win.x, win.y, win.w, win.h)
-  }
-  // 再点亮约一半窗户
-  for (const win of windows) {
-    if (!win.lit) continue
-    const warm = ectx.createLinearGradient(win.x, win.y, win.x, win.y + win.h)
-    if (win.cool) {
-      warm.addColorStop(0, '#dcefff')
-      warm.addColorStop(1, '#8db7d8')
-    } else {
-      warm.addColorStop(0, '#ffe6ae')
-      warm.addColorStop(0.65, '#ffc46e')
-      warm.addColorStop(1, '#f09a3e')
-    }
-    ectx.fillStyle = warm
-    ectx.globalAlpha = 0.7 + rng() * 0.3
-    ectx.fillRect(win.x, win.y, win.w, win.h)
-    ectx.globalAlpha = 1
-    // 百叶 / 窗帘剪影
-    if (rng() > 0.45) {
-      ectx.fillStyle = 'rgba(60,40,20,0.35)'
-      const blinds = 3 + ((rng() * 5) | 0)
-      for (let b = 0; b < blinds; b++) {
-        ectx.fillRect(win.x, win.y + (win.h / blinds) * b, win.w, 2)
-      }
-    }
-  }
-
-  const hctx2 = hCanvas.getContext('2d')!
-  const field = heightField(hctx2, size)
-  const orm = ormTextureFromCanvas(oCanvas, size)
-
+  const emissive = colorTexture(lit.canvas)
+  emissive.repeat.setScalar(0.25)
   return {
-    map: colorTexture(canvas),
-    emissive: colorTexture(eCanvas),
-    normalMap: normalMapFromHeight(field, size, palette.normal),
-    orm,
-    normalScale: palette.normal * 0.55,
-  }
-}
-
-/** 墙面砖缝 / 瓷砖缝 / 混凝土分格 */
-function drawWallPattern(
-  ctx: CanvasRenderingContext2D,
-  hctx: CanvasRenderingContext2D,
-  palette: FacadePalette,
-  size: number,
-  rng: () => number,
-) {
-  if (palette.style === 'brick') {
-    const bw = 32
-    const bh = 8
-    for (let row = 0; row * bh < size; row++) {
-      const offset = row % 2 === 0 ? 0 : bw / 2
-      for (let col = -1; col * bw < size + bw; col++) {
-        const x = col * bw + offset + 1
-        const y = row * bh + 1
-        const w = bw - 2
-        const h = bh - 2
-        const shift = (rng() - 0.5) * 18
-        ctx.fillStyle = `rgb(${palette.wall[0] + shift},${palette.wall[1] + shift * 0.8},${palette.wall[2] + shift * 0.7})`
-        ctx.fillRect(x, y, w, h)
-        ctx.fillStyle = 'rgba(255,255,255,0.05)'
-        ctx.fillRect(x, y, w, 1)
-        hctx.fillStyle = '#a8a8a8'
-        hctx.fillRect(x, y, w, h)
-      }
-      ctx.strokeStyle = 'rgba(196,184,168,0.55)'
-      ctx.lineWidth = 1
-      ctx.beginPath()
-      ctx.moveTo(0, row * bh)
-      ctx.lineTo(size, row * bh)
-      ctx.stroke()
-      hctx.strokeStyle = '#606060'
-      hctx.lineWidth = 1.5
-      hctx.beginPath()
-      hctx.moveTo(0, row * bh)
-      hctx.lineTo(size, row * bh)
-      hctx.stroke()
-    }
-  } else if (palette.style === 'tile') {
-    const tw = 32
-    const th = 16
-    for (let row = 0; row * th < size; row++) {
-      for (let col = 0; col * tw < size; col++) {
-        const x = col * tw + 1
-        const y = row * th + 1
-        const shift = (rng() - 0.5) * 12
-        ctx.fillStyle = `rgb(${palette.wall[0] + shift},${palette.wall[1] + shift},${palette.wall[2] + shift})`
-        ctx.fillRect(x, y, tw - 2, th - 2)
-        ctx.fillStyle = 'rgba(255,255,255,0.07)'
-        ctx.fillRect(x, y, tw - 2, 1)
-        hctx.fillStyle = '#b0b0b0'
-        hctx.fillRect(x, y, tw - 2, th - 2)
-      }
-    }
-    ctx.strokeStyle = 'rgba(150,142,128,0.5)'
-    ctx.lineWidth = 1
-    for (let row = 0; row * th < size; row++) {
-      ctx.beginPath()
-      ctx.moveTo(0, row * th)
-      ctx.lineTo(size, row * th)
-      ctx.stroke()
-    }
-    for (let col = 0; col * tw < size; col++) {
-      ctx.beginPath()
-      ctx.moveTo(col * tw, 0)
-      ctx.lineTo(col * tw, size)
-      ctx.stroke()
-    }
-    hctx.strokeStyle = '#6a6a6a'
-    hctx.lineWidth = 1.5
-    for (let row = 0; row * th < size; row++) {
-      hctx.beginPath()
-      hctx.moveTo(0, row * th)
-      hctx.lineTo(size, row * th)
-      hctx.stroke()
-    }
-    for (let col = 0; col * tw < size; col++) {
-      hctx.beginPath()
-      hctx.moveTo(col * tw, 0)
-      hctx.lineTo(col * tw, size)
-      hctx.stroke()
-    }
-  } else if (palette.style === 'panel') {
-    // 混凝土分格缝 + 涂料颗粒
-    for (let i = 0; i < 4200; i++) {
-      const x = rng() * size
-      const y = rng() * size
-      const v = rng() > 0.5 ? 255 : 0
-      ctx.fillStyle = `rgba(${v},${v},${v},${0.03 + rng() * 0.05})`
-      ctx.fillRect(x, y, 1 + rng() * 2, 1)
-      hctx.fillStyle = `rgba(${v},${v},${v},0.08)`
-      hctx.fillRect(x, y, 1 + rng() * 2, 1)
-    }
-    ctx.strokeStyle = 'rgba(120,118,112,0.5)'
-    ctx.lineWidth = 2
-    hctx.strokeStyle = '#5e5e5e'
-    hctx.lineWidth = 3
-    for (let p = 0; p <= size; p += 128) {
-      ctx.beginPath()
-      ctx.moveTo(p, 0)
-      ctx.lineTo(p, size)
-      ctx.stroke()
-      hctx.beginPath()
-      hctx.moveTo(p, 0)
-      hctx.lineTo(p, size)
-      hctx.stroke()
-    }
-    for (let p = 0; p <= size; p += 256) {
-      ctx.beginPath()
-      ctx.moveTo(0, p)
-      ctx.lineTo(size, p)
-      ctx.stroke()
-      hctx.beginPath()
-      hctx.moveTo(0, p)
-      hctx.lineTo(size, p)
-      hctx.stroke()
-    }
-  } else {
-    // 幕墙：竖挺 + 层间腰线
-    for (let i = 0; i < 1600; i++) {
-      const x = rng() * size
-      const y = rng() * size
-      const v = rng() > 0.5 ? 255 : 0
-      ctx.fillStyle = `rgba(${v},${v},${v},0.03)`
-      ctx.fillRect(x, y, 1, 2)
-    }
-  }
-}
-
-/** 单个窗户单元：窗框、玻璃、窗台、空调外机 */
-function drawWindowCell(
-  ctx: CanvasRenderingContext2D,
-  ectx: CanvasRenderingContext2D,
-  hctx: CanvasRenderingContext2D,
-  octx: CanvasRenderingContext2D,
-  palette: FacadePalette,
-  cx: number,
-  cy: number,
-  cell: number,
-  rng: () => number,
-  windows: { x: number; y: number; w: number; h: number; cool: boolean; lit: boolean }[],
-) {
-  const x = cx + cell * 0.245
-  const y = cy + cell * 0.225
-  const w = cell * 0.51
-  const h = cell * 0.47
-
-  // 窗框
-  const frame = 6
-  ctx.fillStyle = palette.frameWhite ? '#e9e6dd' : palette.frame
-  ctx.fillRect(x - frame, y - frame, w + frame * 2, h + frame * 2)
-  hctx.fillStyle = '#bebebe'
-  hctx.fillRect(x - frame, y - frame, w + frame * 2, h + frame * 2)
-  octx.fillStyle = 'rgb(255,96,196)'
-  octx.fillRect(x - frame, y - frame, w + frame * 2, h + frame * 2)
-
-  // 玻璃
-  const grad = ctx.createLinearGradient(0, y, 0, y + h)
-  grad.addColorStop(0, palette.glassTop)
-  grad.addColorStop(0.42, palette.glassMid)
-  grad.addColorStop(1, palette.glassBottom)
-  ctx.fillStyle = grad
-  ctx.fillRect(x, y, w, h)
-
-  // 天空反光斜带
-  ctx.save()
-  ctx.beginPath()
-  ctx.rect(x, y, w, h)
-  ctx.clip()
-  ctx.fillStyle = 'rgba(255,255,255,0.16)'
-  ctx.beginPath()
-  ctx.moveTo(x - 10, y + h * 0.15)
-  ctx.lineTo(x + w * 0.55, y - 10)
-  ctx.lineTo(x + w * 0.8, y - 10)
-  ctx.lineTo(x - 10, y + h * 0.45)
-  ctx.closePath()
-  ctx.fill()
-  ctx.restore()
-
-  // 室内：百叶 / 窗帘 / 亮灯
-  const interior = rng()
-  const cool = rng() > 0.86
-  if (interior < 0.46) {
-    // 百叶
-    ctx.fillStyle = 'rgba(224,219,205,0.5)'
-    const blinds = 4 + ((rng() * 6) | 0)
-    for (let b = 0; b < blinds; b++) {
-      ctx.fillRect(x + 2, y + 3 + ((h - 6) / blinds) * b, w - 4, 2)
-    }
-  } else if (interior < 0.7) {
-    // 窗帘
-    ctx.fillStyle = 'rgba(232,222,200,0.55)'
-    ctx.fillRect(x + 2, y + 2, w * 0.28, h - 4)
-    ctx.fillStyle = 'rgba(112,118,104,0.5)'
-    ctx.fillRect(x + w * 0.72, y + 2, w * 0.26, h - 4)
-    for (let c = 0; c < 4; c++) {
-      ctx.fillStyle = 'rgba(255,255,255,0.08)'
-      ctx.fillRect(x + 4 + c * 6, y + 2, 2, h - 4)
-    }
-  } else if (interior < 0.82) {
-    // 室内暖光
-    const warm = ctx.createLinearGradient(0, y, 0, y + h)
-    warm.addColorStop(0, 'rgba(255,228,170,0.85)')
-    warm.addColorStop(1, 'rgba(240,168,80,0.7)')
-    ctx.fillStyle = warm
-    ctx.fillRect(x, y, w, h)
-  } else {
-    // 深色室内 + 家具剪影
-    ctx.fillStyle = 'rgba(18,26,34,0.55)'
-    ctx.fillRect(x, y, w, h)
-    ctx.fillStyle = 'rgba(40,50,58,0.7)'
-    ctx.fillRect(x + w * 0.15, y + h * 0.55, w * 0.3, h * 0.35)
-  }
-
-  // 夜景：约一半窗户会亮灯（与白天室内图案无关，百叶窗后也可能亮着）
-  windows.push({
-    x: x + 1,
-    y: y + 1,
-    w: w - 2,
-    h: h - 2,
-    cool,
-    lit: rng() < 0.52,
-  })
-
-  // 中挺 / 开启扇
-  ctx.fillStyle = palette.frameWhite ? '#e9e6dd' : palette.frame
-  ctx.fillRect(x + w * 0.5 - 1.5, y, 3, h)
-  if (rng() > 0.5) ctx.fillRect(x, y + h * 0.18, w, 2.5)
-
-  // 玻璃高度（凹进墙体）
-  hctx.fillStyle = '#434343'
-  hctx.fillRect(x, y, w, h)
-
-  // 窗台
-  ctx.fillStyle = palette.trim
-  ctx.fillRect(x - 9, y + h + 1, w + 18, 7)
-  ctx.fillStyle = 'rgba(0,0,0,0.25)'
-  ctx.fillRect(x - 9, y + h + 8, w + 18, 3)
-  hctx.fillStyle = '#e8e8e8'
-  hctx.fillRect(x - 9, y + h + 1, w + 18, 7)
-  octx.fillStyle = 'rgb(255,150,12)'
-  octx.fillRect(x - 9, y + h + 1, w + 18, 7)
-
-  // 空调外机（约 35% 窗户）
-  if (rng() > 0.65) {
-    const ax = x + w - cell * 0.17
-    const ay = y + h + 14
-    const aw = cell * 0.16
-    const ah = cell * 0.1
-    ctx.fillStyle = '#c9c9c2'
-    ctx.fillRect(ax, ay, aw, ah)
-    ctx.strokeStyle = 'rgba(70,70,66,0.7)'
-    ctx.lineWidth = 1
-    ctx.strokeRect(ax, ay, aw, ah)
-    for (let g = 0; g < 5; g++) {
-      ctx.fillStyle = 'rgba(90,90,86,0.5)'
-      ctx.fillRect(ax + 2, ay + 2 + g * 3, aw - 4, 1)
-    }
-    hctx.fillStyle = '#d8d8d8'
-    hctx.fillRect(ax, ay, aw, ah)
-    octx.fillStyle = 'rgb(255,120,150)'
-    octx.fillRect(ax, ay, aw, ah)
-  }
-}
-
-/** 玻璃幕墙：竖向竖挺 + 层间腰线 + 2×2 网格 */
-function drawCurtainWall(
-  ctx: CanvasRenderingContext2D,
-  ectx: CanvasRenderingContext2D,
-  hctx: CanvasRenderingContext2D,
-  octx: CanvasRenderingContext2D,
-  palette: FacadePalette,
-  size: number,
-  rng: () => number,
-  windows: { x: number; y: number; w: number; h: number; cool: boolean; lit: boolean }[],
-) {
-  const paneW = 64
-  const paneH = 128
-
-  // 幕墙玻璃
-  for (let row = 0; row * paneH < size; row++) {
-    for (let col = 0; col * paneW < size; col++) {
-      const x = col * paneW
-      const y = row * paneH
-      const grad = ctx.createLinearGradient(0, y, 0, y + paneH)
-      grad.addColorStop(0, palette.glassTop)
-      grad.addColorStop(0.45, palette.glassMid)
-      grad.addColorStop(1, palette.glassBottom)
-      ctx.fillStyle = grad
-      ctx.fillRect(x, y, paneW, paneH)
-      // 每块玻璃的色差 / 天空反光
-      ctx.fillStyle = `rgba(${rng() > 0.5 ? '255,255,255' : '10,30,44'},${0.02 + rng() * 0.07})`
-      ctx.fillRect(x, y, paneW, paneH)
-      if (rng() > 0.55) {
-        ctx.fillStyle = 'rgba(255,255,255,0.1)'
-        ctx.beginPath()
-        ctx.moveTo(x, y + paneH * (0.2 + rng() * 0.4))
-        ctx.lineTo(x + paneW, y + paneH * (0.05 + rng() * 0.3))
-        ctx.lineTo(x + paneW, y + paneH * 0.45)
-        ctx.lineTo(x, y + paneH * 0.75)
-        ctx.closePath()
-        ctx.fill()
-      }
-      // 点亮 / 深色室内
-      const r = rng()
-      const isLit = r < 0.42
-      if (isLit) {
-        const warm = ctx.createLinearGradient(0, y + 20, 0, y + paneH)
-        warm.addColorStop(0, 'rgba(255,236,190,0.8)')
-        warm.addColorStop(1, 'rgba(240,180,100,0.6)')
-        ctx.fillStyle = warm
-        ctx.fillRect(x + 4, y + 18, paneW - 8, paneH - 24)
-      }
-      windows.push({
-        x: x + 5,
-        y: y + 19,
-        w: paneW - 10,
-        h: paneH - 26,
-        cool: rng() > 0.8,
-        lit: isLit,
-      })
-      // 高度：玻璃凹进
-      hctx.fillStyle = '#505050'
-      hctx.fillRect(x, y, paneW, paneH)
-      octx.fillStyle = 'rgb(238,20,0)'
-      octx.fillRect(x, y, paneW, paneH)
-    }
-  }
-
-  // 层间腰线（深色铝板）
-  for (let y = 0; y < size; y += 256) {
-    ctx.fillStyle = '#2b333a'
-    ctx.fillRect(0, y, size, 18)
-    ctx.fillStyle = 'rgba(255,255,255,0.1)'
-    ctx.fillRect(0, y, size, 2)
-    hctx.fillStyle = '#c8c8c8'
-    hctx.fillRect(0, y, size, 18)
-    octx.fillStyle = 'rgb(255,80,190)'
-    octx.fillRect(0, y, size, 18)
-  }
-
-  // 竖向竖挺
-  for (let x = 0; x < size; x += paneW) {
-    ctx.fillStyle = '#59636b'
-    ctx.fillRect(x, 0, 3, size)
-    ctx.fillStyle = 'rgba(255,255,255,0.16)'
-    ctx.fillRect(x, 0, 1, size)
-    hctx.fillStyle = '#d8d8d8'
-    hctx.fillRect(x, 0, 3, size)
-    octx.fillStyle = 'rgb(255,80,190)'
-    octx.fillRect(x, 0, 3, size)
-  }
-}
-
-/** 窗下雨水痕：真实的楼立面几乎都有 */
-function drawWallGrime(ctx: CanvasRenderingContext2D, size: number, rng: () => number) {
-  for (let i = 0; i < 40; i++) {
-    const x = rng() * size
-    const w = 2 + rng() * 7
-    const top = rng() * size
-    const len = 20 + rng() * 90
-    const grad = ctx.createLinearGradient(0, top, 0, top + len)
-    grad.addColorStop(0, 'rgba(52,48,42,0.16)')
-    grad.addColorStop(1, 'rgba(52,48,42,0)')
-    ctx.fillStyle = grad
-    ctx.fillRect(x, top, w, len)
-  }
-  // 大块雨渍 / 霉斑
-  for (let i = 0; i < 8; i++) {
-    const x = rng() * size
-    const y = rng() * size
-    const r = 20 + rng() * 60
-    const g = ctx.createRadialGradient(x, y, 0, x, y, r)
-    g.addColorStop(0, 'rgba(60,58,52,0.09)')
-    g.addColorStop(1, 'rgba(60,58,52,0)')
-    ctx.fillStyle = g
-    ctx.fillRect(x - r, y - r, r * 2, r * 2)
+    map, normalMap: normalMapFromHeight(heights, size, 1.6), normalScale: 0.72,
+    orm: dataTexture(orm.canvas), emissive,
   }
 }
 

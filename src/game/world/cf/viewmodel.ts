@@ -1,6 +1,7 @@
 import * as THREE from 'three'
 import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeometry.js'
 
+import { campusPhoto } from '../three/campusPhotos'
 import { OPERATORS, type OperatorColors } from '../../operators'
 import { cfClamp, cfDamp } from './math'
 import type { CfWeaponSpec } from './weapons'
@@ -226,16 +227,17 @@ export class CfViewModel {
       roughness: 0.28,
       envMapIntensity: 1.9,
     }))
+    const weave = campusPhoto('fabric')
     const glove = this.track(new THREE.MeshStandardMaterial({
-      color: this.colors.glove,
+      color: this.colors.glove, map: weave, bumpMap: weave, bumpScale: 0.00045,
       metalness: 0.08,
       roughness: 0.85,
     }))
     const sleeve = this.track(new THREE.MeshStandardMaterial({
-      color: this.colors.fabric, roughness: 0.86,
+      color: this.colors.fabric, map: weave, bumpMap: weave, bumpScale: 0.00075, roughness: 0.86,
     }))
     const guard = this.track(new THREE.MeshStandardMaterial({
-      color: this.colors.shell, metalness: 0.19, roughness: 0.48,
+      color: this.colors.shellDark, map: weave, roughness: 0.8,
     }))
     const wristBand = this.track(new THREE.MeshStandardMaterial({
       color: this.colors.accent, roughness: 0.51,
@@ -305,35 +307,54 @@ export class CfViewModel {
       arm.rotation.set(supportArm ? 0.43 : 0.19, side * 0.40, side * 0.12)
       group.add(arm)
       const length = supportArm ? 0.58 : 0.27
-      const fabric = new THREE.CylinderGeometry(0.055, 0.044, length, 12, 1)
+      const fabric = new THREE.CylinderGeometry(0.062, 0.043, length, 24, 44)
+      const positions = fabric.getAttribute('position')
+      const uv = fabric.getAttribute('uv')
+      for (let i = 0; i < positions.count; i++) {
+        const x = positions.getX(i), z = positions.getZ(i)
+        const along = positions.getY(i) + length * 0.5
+        const angle = Math.atan2(z, x)
+        const folds = Math.sin(93 * along + 0.85 * Math.sin(3 * angle + along * 24))
+        const radius = 1 + 0.058 * folds + 0.023 * Math.sin(165 * along - angle * 2)
+        positions.setXYZ(i, x * radius, positions.getY(i), z * radius)
+        uv.setY(i, uv.getY(i) * length / 0.24)
+      }
+      fabric.computeVertexNormals()
       fabric.rotateX(Math.PI / 2).scale(1, 0.9, 1)
       add(fabric, sleeve, 0, 0, length / 2 - 0.012, 0, 0, 0, arm)
-      rbox(0.094, 0.088, 0.024, wristBand, 0, 0, 0.018, 0, 0, 0, arm)
-      rbox(0.065, 0.018, 0.122, guard, 0, 0.042, 0.108, -0.04, 0, 0, arm)
-      rbox(0.053, 0.009, 0.028, glove, 0, 0.051, 0.14, -0.01, 0, 0, arm)
+      cyl(0.046, 0.043, 0.052, glove, 0, 0, 0.006, 24, arm)
+      cyl(0.048, 0.046, 0.026, guard, 0, 0, 0.018, 24, arm)
+      cyl(0.0485, 0.048, 0.003, wristBand, 0, 0, 0.028, 24, arm)
+      rbox(0.033, 0.007, 0.024, guard, 0, 0.046, 0.018, 0, 0, 0, arm)
+    }
+
+    function palm(x: number, y: number, z: number, side: number) {
+      const hand = new THREE.Group()
+      hand.position.set(x, y, z)
+      hand.rotation.set(0.19, -side * 0.12, side * 0.14)
+      group.add(hand)
+      const back = new THREE.SphereGeometry(1, 16, 12).scale(0.034, 0.043, 0.055)
+      add(back, glove, 0, 0, 0, 0, 0, 0, hand)
+      const thumb = new THREE.CapsuleGeometry(0.012, 0.039, 4, 10)
+      add(thumb, glove, -side * 0.025, 0.026, -0.009, -0.98, 0, side * 0.52, hand)
+      for (let i = 0; i < 4; i++) {
+        const digit = new THREE.CapsuleGeometry(0.01 - i * 0.00038, 0.035 - i * 0.002, 4, 8)
+        add(digit, glove, -side * 0.015, 0.027 - i * 0.018, -0.038 + 0.0011 * i * i, 0, -side * 0.51, Math.PI / 2, hand)
+      }
     }
 
     const addHands = (gripZ: number, foregripZ: number | null, gripY = -0.1, foreY = -0.095) => {
-      // 右手从射手一侧（画面前方）包住握把：掌背朝向镜头
-      rbox(0.056, 0.08, 0.092, glove, 0.03, gripY, gripZ + 0.02, 0.18, 0, 0.05)
-      // 四指绕到握把前方
-      box(0.052, 0.018, 0.055, glove, 0.004, gripY + 0.022, gripZ - 0.035, 0.12, 0, 0)
-      // 拇指压在握把左侧
-      rbox(0.02, 0.052, 0.03, glove, -0.026, gripY + 0.008, gripZ - 0.012, 0, 0, 0.24)
+      palm(0.03, gripY, gripZ + 0.02, 1)
       addCuff(0.049, gripY - 0.027, gripZ + 0.056, 1)
       if (foregripZ !== null) {
-        // 左手：托住护木（从上方视角只能看到手指）
-        rbox(0.062, 0.072, 0.09, glove, -0.014, foreY, foregripZ, 0.12, 0, -0.16)
-        box(0.03, 0.014, 0.066, glove, -0.014, foreY + 0.03, foregripZ - 0.035, 0.12, 0, -0.16)
+        palm(-0.024, foreY, foregripZ, -1)
         addCuff(-0.045, foreY - 0.029, foregripZ + 0.032, -1)
       }
     }
 
     const addPistolHands = () => {
-      // 双手握持：右手包住握把，左手托住右手
-      rbox(0.058, 0.078, 0.088, glove, 0.022, -0.135, -0.15, 0.24, 0, 0.06)
-      rbox(0.052, 0.065, 0.075, glove, -0.026, -0.155, -0.13, 0.18, 0, -0.22)
-      box(0.036, 0.016, 0.05, glove, 0.004, -0.1, -0.175, 0.2, 0, 0)
+      palm(0.022, -0.135, -0.15, 1)
+      palm(-0.026, -0.155, -0.13, -1)
       addCuff(0.039, -0.159, -0.105, 1)
       addCuff(-0.043, -0.171, -0.091, -1)
     }

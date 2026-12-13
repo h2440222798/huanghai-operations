@@ -4,6 +4,8 @@ import { useRoute, useRouter } from 'vue-router'
 
 import GameHud from '@/components/GameHud.vue'
 import ModeIcon from '@/components/ModeIcon.vue'
+import { preloadPeople } from '@/game/world/three/tideOperator'
+import { preloadCampusPhotos } from '@/game/world/three/campusPhotos'
 import OperatorPreview from '@/components/OperatorPreview.vue'
 import { ARMS_LADDER, matchTimeOfDay } from '@/game/arenaModes'
 import { GAME_MODES, resolveGameMode } from '@/game/meta'
@@ -87,6 +89,11 @@ async function bootstrap() {
   loading.value = true
   await nextTick()
   try {
+    await Promise.all([
+      preloadCampusPhotos(),
+      preloadPeople(store.operator, mode.value === 'classic' || mode.value === 'delta'),
+    ])
+    if (!container.value) return
     const app = new CampusApp(container.value, {}, {
       initialTime: matchTimeOfDay(mode.value),
       cinematic: store.cinematic,

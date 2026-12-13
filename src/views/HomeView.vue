@@ -10,6 +10,7 @@ import { CF_LOADOUT_SLOTS, cfWeaponRating, getCfWeapon, weaponsForSlot, type CfS
 import type { GameModeId, LoadoutChoice } from '@/game/types'
 import { useGameStore } from '@/stores/game'
 
+const portraitBase = import.meta.env.BASE_URL + 'models/people/'
 const router = useRouter()
 const store = useGameStore()
 
@@ -251,7 +252,10 @@ function enterBattle() {
               :aria-pressed="store.operator === id"
               :style="{ '--operator-color': item.colors.light }"
               @click="store.operator = id"
-            ><i></i>{{ item.name }}</button>
+            >
+              <img :src="portraitBase + id + '.webp'" alt="" width="56" height="56" />
+              {{ item.name }}
+            </button>
           </div>
           <p><strong>{{ operator.active }}</strong> {{ operator.description }}</p>
           <p><strong>{{ operator.passive }}</strong> {{ operator.passiveDescription }}</p>
@@ -299,7 +303,7 @@ function enterBattle() {
 
 .operator-picker__grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(48px, 1fr));
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 5px;
   margin: 9px 0;
 }
@@ -316,8 +320,27 @@ function enterBattle() {
   cursor: pointer;
 }
 
-.operator-picker__grid button[aria-pressed='true'] { border-color: var(--operator-color); background: #1e3240; }
-.operator-picker__grid i { display: inline-block; margin-right: 4px; width: 5px; height: 5px; background: var(--operator-color); border-radius: 50%; }
+.operator-picker__grid button {
+  overflow: hidden;
+  padding: 0 0 5px;
+  line-height: 1.3;
+}
+.operator-picker__grid img {
+  display: block;
+  width: 100%;
+  height: auto;
+  aspect-ratio: 1.05;
+  object-fit: cover;
+  margin-bottom: 4px;
+  background: radial-gradient(ellipse at bottom, #455565, #16202b);
+}
+.operator-picker__grid button:hover { border-color: #8597a7; }
+.operator-picker__grid button[aria-pressed='true'] {
+  border-color: var(--operator-color);
+  color: var(--operator-color);
+  background: #1e3240;
+  box-shadow: inset 0 -2px var(--operator-color);
+}
 .operator-picker p { margin: 4px 0 0; color: #aac1ce; font-size: 11px; line-height: 1.55; }
 .operator-picker strong { color: #e4f2f7; margin-right: 4px; }
 .gadget-picker { flex-wrap: wrap; color: #dbeaf1; font-size: 12px; }

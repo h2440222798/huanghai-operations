@@ -15,8 +15,8 @@ export const OPERATORS = {
     passiveDescription: '亲自击倒对手后恢复 8 点护甲。',
     duration: 7, cooldown: 24,
     colors: {
-      shell: '#c9d6d9', shellDark: '#668293', fabric: '#2a4f61', rubber: '#172632',
-      glove: '#233644', accent: '#f18445', light: '#59e5ec',
+      shell: '#c9d6d9', shellDark: '#668293', fabric: '#bfcbd0', rubber: '#172632',
+      glove: '#84939d', accent: '#f18445', light: '#59e5ec',
     },
   },
   echo: {
@@ -25,8 +25,8 @@ export const OPERATORS = {
     passiveDescription: '常态探测距离更远，开镜散布降低 24%。',
     duration: 8, cooldown: 22,
     colors: {
-      shell: '#b8b8dc', shellDark: '#71699b', fabric: '#47395f', rubber: '#241e36',
-      glove: '#332c48', accent: '#d596ff', light: '#c4a1ff',
+      shell: '#b8b8dc', shellDark: '#71699b', fabric: '#353637', rubber: '#241e36',
+      glove: '#282828', accent: '#d596ff', light: '#c4a1ff',
     },
   },
   gale: {
@@ -35,8 +35,8 @@ export const OPERATORS = {
     passiveDescription: '换弹时间缩短 18%。',
     duration: 6, cooldown: 21,
     colors: {
-      shell: '#d7d3a8', shellDark: '#767c50', fabric: '#35564a', rubber: '#172d26',
-      glove: '#293d34', accent: '#d6ef78', light: '#aaed90',
+      shell: '#d7d3a8', shellDark: '#767c50', fabric: '#68704c', rubber: '#172d26',
+      glove: '#434735', accent: '#d6ef78', light: '#aaed90',
     },
   },
   astral: {
@@ -45,8 +45,8 @@ export const OPERATORS = {
     passiveDescription: '每次亲自击倒对手，陨星冷却缩短 2 秒。',
     duration: 1.6, cooldown: 24,
     colors: {
-      shell: '#465367', shellDark: '#313348', fabric: '#312f40', rubber: '#1c1922',
-      glove: '#3c3443', accent: '#ff905a', light: '#ffc87f',
+      shell: '#465367', shellDark: '#313348', fabric: '#34475c', rubber: '#1c1922',
+      glove: '#222732', accent: '#ff905a', light: '#ffc87f',
     },
   },
   ember: {
@@ -55,8 +55,8 @@ export const OPERATORS = {
     passiveDescription: '医疗包额外恢复 12 点生命。',
     duration: 5, cooldown: 25,
     colors: {
-      shell: '#e0c5b7', shellDark: '#a17869', fabric: '#56323a', rubber: '#321e26',
-      glove: '#473038', accent: '#ff8273', light: '#fff0be',
+      shell: '#e0c5b7', shellDark: '#a17869', fabric: '#c3a47b', rubber: '#321e26',
+      glove: '#6e573d', accent: '#ff8273', light: '#fff0be',
     },
   },
 } satisfies Record<string, {

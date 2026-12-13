@@ -1,5 +1,6 @@
 import * as THREE from 'three'
 import {
+  addCourtyardEntry,
   makeGenericBuilding,
   makeDormBlock,
   makeGateArch,
@@ -28,11 +29,12 @@ import {
   makeBuildingAprons,
   plantTrees,
   mulberry32,
+  type ApronRect,
   type Water,
   type Rect,
 } from './environment'
 import { makePlayground, makeBench, makePavilion, makeBirds, makeHedge, makePlanter } from './props'
-import { makeLabelSprite, makeSignTexture } from './textures'
+import { makeLabelSprite } from './textures'
 import { paint, paintedStone } from './materials'
 import type { CircleCollider } from './controls'
 
@@ -62,7 +64,8 @@ function lShapeBuilding(
   for (const p of parts) {
     const h = p.size[2] * 3.1
     const body = makeWindowedBox(p.size[0], h, p.size[1], p.size[2], 0.42, {
-      variant: 'tile',
+      variant: name.includes('知信楼') ? (p.size === main ? 'brick' : 'concrete') : 'tile',
+      podium: false,
       seed: p.pos[0] * 31 + p.pos[1] * 17,
     })
     body.position.set(p.pos[0], 0, p.pos[1])
@@ -75,13 +78,7 @@ function lShapeBuilding(
     parapet.castShadow = true
     g.add(parapet)
   }
-  const h0 = main[2] * 3.1
-  const sign = new THREE.Mesh(
-    new THREE.PlaneGeometry(10, 1.4),
-    new THREE.MeshStandardMaterial({ map: makeSignTexture(name, '#274a68', '#f4e6b8'), roughness: 0.6 }),
-  )
-  sign.position.set(0, h0 * 0.6, main[1] / 2 + 0.06)
-  g.add(sign)
+  addCourtyardEntry(g, name, main[0], main[1], main[2])
   g.userData.building = { name, info } satisfies BuildingData
   return g
 }
@@ -152,7 +149,7 @@ export function buildQdhhCampus(scene: THREE.Scene): QdhhBuild {
   const colliders: CircleCollider[] = []
   const treeRects: Rect[] = []
   const treeCircles: { x: number; z: number; r: number }[] = []
-  const aprons: { x: number; z: number; w: number; d: number }[] = []
+  const aprons: ApronRect[] = []
 
   makeGround(scene)
 
@@ -648,6 +645,16 @@ export function buildQdhhCampus(scene: THREE.Scene): QdhhBuild {
   /* ------ 树木 ------ */
   // 城市道路也纳入排除
   roadRects.push([-380, 380, -11, 11], [-380, 380, 152, 168])
+  // 知新楼门前铺装延伸到南侧道路，给门厅留出开阔视线。
+  aprons.push({ x: 65, z: 137.5, w: 15, d: 33, forecourt: true })
+  for (const side of [-1, 1]) {
+    for (const z of [121.5, 129.5]) {
+      const pot = makePlanter(65 + side * 6.5, z)
+      pot.position.y = 0.12
+      propsGroup.add(pot)
+    }
+  }
+  treeRects.push([53, 77, 116, 155])
   treeRects.push(...roadRects)
   treeRects.push([-380, 380, -168, -130]) // 龙山山脚线以北不种树
   treeCircles.push(

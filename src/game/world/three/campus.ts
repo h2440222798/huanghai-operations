@@ -377,7 +377,7 @@ export class CampusApp {
     lerpColor(this.sky.moonLight.color, '#9fb6e0', '#8fa8d8', dayF)
 
     // 半球环境光（补一点，避免背光面死黑；IBL 会再补一层）
-    this.sky.hemiLight.intensity = 0.34 + dayF * 0.20 + duskGlow * 0.17 + nightF * 0.13
+    this.sky.hemiLight.intensity = 0.34 + dayF * 0.61 + duskGlow * 0.42 + nightF * 0.13
     lerpColor(this.sky.hemiLight.color, '#283a55', '#a8c6eb', dayF)
     this.sky.hemiLight.color.lerp(PALETTE.hemiDusk, duskGlow * 0.4)
     lerpColor(this.sky.hemiLight.groundColor, '#0a0d12', '#4a4030', dayF)
